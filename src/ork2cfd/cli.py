@@ -39,12 +39,26 @@ from .models.cfd import (
     default_fluent_cores,
 )
 from .models.rocket import FinCrossSection
-from .optimize import FinOptimizationConfig, run_fin_optimization
+from .optimize import (
+    FLUTTER_EPSILON_MODES,
+    FLUTTER_FORMULA_DISPLAY,
+    FinOptimizationConfig,
+    compute_flutter_thickness_sensitivity,
+    compute_mach_cone_diagnostics,
+    run_fin_optimization,
+)
 from .optimize.models import ACTIVE_CONTINUOUS_PARAMS
 from .parser.ork_parser import parse_ork_file
 from .physics.boundary_layer import compute_boundary_layer
 from .physics.regime import recommend_solver
 from .pipeline import run_pipeline, sanitize_stem
+from .run_log import get_run_log
+from .workfile import (
+    is_work_file,
+    load_work_file,
+    register_work_extension_windows,
+    unregister_work_extension_windows,
+)
 
 console = Console()
 
@@ -73,6 +87,8 @@ def _require_positive(
 @click.pass_context
 def main(ctx: click.Context) -> None:
     """Convert OpenRocket (.ork) files into CFD-ready STEP, ANSYS scripts, and Workbench."""
+    run_log = get_run_log()
+    run_log.install_exception_hooks()
     if ctx.invoked_subcommand is None:
         from .gui.app import launch_gui
 
@@ -80,12 +96,15 @@ def main(ctx: click.Context) -> None:
 
 
 @main.command()
-@click.argument("ork_file", required=False, type=click.Path(exists=True, path_type=Path))
-def gui(ork_file: Path | None = None) -> None:
-    """Launch the ork2cfd desktop GUI (optionally pre-loading an .ork file)."""
+@click.argument("input_file", required=False, type=click.Path(exists=True, path_type=Path))
+def gui(input_file: Path | None = None) -> None:
+    """Launch the ork2cfd desktop GUI (optionally pre-loading an .ork or .work file)."""
     from .gui.app import launch_gui
 
-    launch_gui(initial_ork=ork_file)
+    if input_file is not None and is_work_file(input_file):
+        launch_gui(initial_work=input_file)
+    else:
+        launch_gui(initial_ork=input_file)
 
 
 @main.command()
@@ -197,6 +216,11 @@ def inspect(ork_file: Path) -> None:
     help="Automatically run headless ANSYS Fluent to compute Cd and save solved .cas.h5/.dat.h5.",
 )
 @click.option(
+    "--sweep-videos/--no-sweep-videos",
+    default=False,
+    help="Auto-generate 3D axial sweep MP4 videos (Velocity, Pressure, Density) via CFD-Post.",
+)
+@click.option(
     "--mesh-convergence/--no-mesh-convergence",
     default=False,
     show_default=True,
@@ -252,6 +276,7 @@ def convert(
     wbpj: bool,
     wbpz: bool,
     run_cfd: bool,
+    sweep_videos: bool,
     mesh_convergence: bool,
     mesh_conv_tol: float,
     mesh_conv_levels: int,
@@ -264,7 +289,7 @@ def convert(
     _require_finite("--alt", altitude_m)
     _require_finite("--aoa", aoa_deg)
     _require_positive("--yplus", target_yplus)
-    _require_finite("--blunt-mm", blunt_mm)
+    _require_positive("--blunt-mm", blunt_mm, minimum=0.0, inclusive=True)
     _require_positive("--cores", float(cores), minimum=1.0, inclusive=True)
     _require_positive("--iters", float(iterations), minimum=1.0, inclusive=True)
     _require_positive("--mesh-conv-tol", mesh_conv_tol)
@@ -309,6 +334,7 @@ def convert(
             build_wbpj=(wbpj and use_cfd_step),
             archive_wbpz=(wbpz and use_cfd_step),
             auto_run_cfd=(run_cfd and use_cfd_step),
+            generate_sweep_videos=(sweep_videos and run_cfd and use_cfd_step),
         ),
         mesh_convergence=MeshConvergenceConfig(
             enabled=mesh_convergence,
@@ -623,14 +649,41 @@ def verify(
     type=float,
     default=2.0,
     show_default=True,
-    help="Minimum NACA TN 4197 fin flutter factor of safety V_f / V_flight (0 to disable).",
+    help=(
+        "Minimum updated NACA TN 4197 / Bennett (PoF #615) fin flutter factor of safety "
+        "V_f / V_flight using Y = 24*eps*k*P_o/pi (0 to disable)."
+    ),
 )
 @click.option(
     "--shear-modulus-gpa",
     type=float,
     default=15.0,
     show_default=True,
-    help="Fin material shear modulus G in GPa for flutter velocity calculation.",
+    help="Effective fin shear modulus G_E in GPa for updated fin flutter calculation.",
+)
+@click.option(
+    "--flutter-epsilon-mode",
+    type=click.Choice(list(FLUTTER_EPSILON_MODES), case_sensitive=False),
+    default="swept_centroid",
+    show_default=True,
+    help=(
+        "Fin centroid offset mode for Y = 24*eps*k*P_o/pi: "
+        "'swept_centroid' uses eps = C_x/c_r - 0.25 (Bennett PoF #615/#617); "
+        "'symmetric' fixes eps = 0.25 (Y = 270.92 kPa)."
+    ),
+)
+@click.option(
+    "--max-taper-ratio",
+    type=float,
+    default=1.0,
+    show_default=True,
+    help="Maximum allowed tip-to-root chord taper ratio c_t / c_r (in (0, 1]).",
+)
+@click.option(
+    "--max-overhang-mm",
+    type=float,
+    default=None,
+    help="Optional upper bound on aft tip overhang m + c_t - c_r (mm).",
 )
 @click.option(
     "--cg-m",
@@ -654,12 +707,93 @@ def verify(
     help="Comma-separated fin parameters to keep locked/fixed (excluded from --params).",
 )
 @click.option(
+    "--min-root-mm",
+    type=float,
+    default=None,
+    help="Optional lower bound on optimized fin root chord (mm, >= 21).",
+)
+@click.option(
+    "--max-root-mm",
+    type=float,
+    default=None,
+    help="Optional upper bound on optimized fin root chord (mm, <= 2500).",
+)
+@click.option(
+    "--min-tip-mm",
+    type=float,
+    default=None,
+    help="Optional lower bound on optimized fin tip chord (mm, >= 15).",
+)
+@click.option(
+    "--max-tip-mm",
+    type=float,
+    default=None,
+    help="Optional upper bound on optimized fin tip chord (mm, <= 2500).",
+)
+@click.option(
+    "--min-span-mm",
+    type=float,
+    default=None,
+    help="Optional lower bound on optimized fin span/height (mm, >= 21).",
+)
+@click.option(
+    "--max-span-mm",
+    type=float,
+    default=None,
+    help="Optional upper bound on optimized fin span/height (mm, <= 2000).",
+)
+@click.option(
+    "--min-sweep-deg",
+    type=float,
+    default=None,
+    help="Optional lower bound on optimized LE sweep angle (deg, >= -15).",
+)
+@click.option(
+    "--max-sweep-deg",
+    type=float,
+    default=None,
+    help="Optional upper bound on optimized LE sweep angle (deg, <= 75).",
+)
+@click.option(
+    "--min-thickness-mm",
+    type=float,
+    default=None,
+    help="Optional lower bound on optimized fin thickness (mm, >= 0.5).",
+)
+@click.option(
+    "--max-thickness-mm",
+    type=float,
+    default=None,
+    help="Optional upper bound on optimized fin thickness (mm, <= 50).",
+)
+@click.option(
+    "--analytic-preopt/--no-analytic-preopt",
+    default=True,
+    show_default=True,
+    help="Run pre-CFD OpenRocket / analytical multi-variable search to seed Sim 2.",
+)
+@click.option(
+    "--openrocket-preopt/--no-openrocket-preopt",
+    default=True,
+    show_default=True,
+    help="Use local headless OpenRocket engine during pre-search when available (else Python).",
+)
+@click.option(
     "--cross-sections",
     default="",
     show_default=True,
     help=(
-        "Optional comma-separated cross-sections to screen "
+        "Optional comma-separated cross-sections to screen before geometry optimization "
         "(empty keeps .ork cross-section fixed)."
+    ),
+)
+@click.option(
+    "--verify-profiles",
+    default="",
+    show_default=True,
+    help=(
+        "Optional comma-separated cross-sections (e.g. double_wedge,airfoil) to run at "
+        "verification resolution on the winning planform."
     ),
 )
 @click.option(
@@ -671,7 +805,7 @@ def verify(
 @click.option(
     "--shape",
     type=click.Choice([s.value for s in EnclosureShape]),
-    default=EnclosureShape.CYLINDER.value,
+    default=EnclosureShape.BULLET.value,
     show_default=True,
 )
 @click.option(
@@ -718,6 +852,13 @@ def verify(
     help="Use fast analytical drag proxy instead of ANSYS Fluent (exports valid .ork & STEP).",
 )
 @click.option(
+    "--analytic-only-cfd/--no-analytic-only-cfd",
+    "analytic_only_cfd",
+    default=False,
+    show_default=True,
+    help="Run ONLY the fast analytic/OpenRocket proxy, apply best fin, and run 1 CFD solve.",
+)
+@click.option(
     "--no-cad",
     is_flag=True,
     default=False,
@@ -736,10 +877,26 @@ def optimize_fins(
     min_sm: float,
     min_flutter_fos: float,
     shear_modulus_gpa: float,
+    flutter_epsilon_mode: str,
+    max_taper_ratio: float,
+    max_overhang_mm: float | None,
     cg_m: float | None,
     params: str,
     lock_params: str,
+    min_root_mm: float | None,
+    max_root_mm: float | None,
+    min_tip_mm: float | None,
+    max_tip_mm: float | None,
+    min_span_mm: float | None,
+    max_span_mm: float | None,
+    min_sweep_deg: float | None,
+    max_sweep_deg: float | None,
+    min_thickness_mm: float | None,
+    max_thickness_mm: float | None,
+    analytic_preopt: bool,
+    openrocket_preopt: bool,
     cross_sections: str,
+    verify_profiles: str,
     mode: str,
     shape: str,
     preset: str,
@@ -752,6 +909,7 @@ def optimize_fins(
     cores: int,
     iterations: int,
     dry_run: bool,
+    analytic_only_cfd: bool,
     no_cad: bool,
     resume: bool,
 ) -> None:
@@ -763,13 +921,42 @@ def optimize_fins(
     _require_positive("--min-sm", min_sm)
     _require_positive("--min-flutter-fos", min_flutter_fos, minimum=0.0, inclusive=True)
     _require_positive("--shear-modulus-gpa", shear_modulus_gpa)
+    _require_finite("--max-taper-ratio", max_taper_ratio)
+    if max_taper_ratio <= 0.0 or max_taper_ratio > 1.0:
+        raise click.BadParameter(
+            f"must be in (0, 1] (got {max_taper_ratio}).",
+            param_hint="--max-taper-ratio",
+        )
+    if max_overhang_mm is not None:
+        _require_finite("--max-overhang-mm", max_overhang_mm)
     _require_positive("--yplus", target_yplus)
     _require_positive("--mesh-conv-tol", mesh_conv_tol)
-    _require_finite("--blunt-mm", blunt_mm)
+    _require_positive("--blunt-mm", blunt_mm, minimum=0.0, inclusive=True)
     _require_positive("--cores", float(cores), minimum=1.0, inclusive=True)
     _require_positive("--iters", float(iterations), minimum=1.0, inclusive=True)
     if cg_m is not None:
-        _require_finite("--cg-m", cg_m)
+        _require_positive("--cg-m", cg_m, minimum=0.0, inclusive=True)
+
+    for min_val, max_val, min_flag, max_flag, lo_lim, hi_lim in (
+        (min_root_mm, max_root_mm, "--min-root-mm", "--max-root-mm", 21.0, 2500.0),
+        (min_tip_mm, max_tip_mm, "--min-tip-mm", "--max-tip-mm", 15.0, 2500.0),
+        (min_span_mm, max_span_mm, "--min-span-mm", "--max-span-mm", 21.0, 2000.0),
+        (min_sweep_deg, max_sweep_deg, "--min-sweep-deg", "--max-sweep-deg", -15.0, 75.0),
+        (min_thickness_mm, max_thickness_mm, "--min-thickness-mm", "--max-thickness-mm", 0.5, 50.0),
+    ):
+        for flag, val in ((min_flag, min_val), (max_flag, max_val)):
+            if val is not None:
+                _require_finite(flag, val)
+                if val < lo_lim or val > hi_lim:
+                    raise click.BadParameter(
+                        f"must be between {lo_lim:g} and {hi_lim:g} (got {val}).",
+                        param_hint=flag,
+                    )
+        if min_val is not None and max_val is not None and max_val <= min_val:
+            raise click.BadParameter(
+                f"{max_flag} must be greater than {min_flag}.",
+                param_hint=max_flag,
+            )
 
     rocket = parse_ork_file(ork_file).select_stages(stage)
     target_dir = out_dir or (ork_file.parent / f"{sanitize_stem(rocket.name)}_fin_opt")
@@ -790,6 +977,11 @@ def optimize_fins(
             FinCrossSection.from_str(c.strip()) for c in cross_sections.split(",") if c.strip()
         )
     )
+    verify_cs_list = tuple(
+        dict.fromkeys(
+            FinCrossSection.from_str(c.strip()) for c in verify_profiles.split(",") if c.strip()
+        )
+    )
     if not active_params and not cs_list:
         raise click.BadParameter(
             "At least one parameter must remain active in --params or --cross-sections.",
@@ -802,12 +994,29 @@ def optimize_fins(
         target_fin_stage=target_fin_stage,
         active_params=active_params,
         screen_cross_sections=cs_list,
+        verify_cross_sections=verify_cs_list,
         mach=mach,
         altitude_m=altitude_m,
         aoa_deg=aoa_deg,
         min_static_margin_cal=min_sm,
         fin_shear_modulus_pa=shear_modulus_gpa * 1e9,
         min_flutter_sf=min_flutter_fos,
+        flutter_epsilon_mode=flutter_epsilon_mode.lower(),
+        max_taper_ratio=max_taper_ratio,
+        max_aft_overhang_m=(max_overhang_mm / 1000.0 if max_overhang_mm is not None else None),
+        min_root_chord_m=(min_root_mm / 1000.0 if min_root_mm is not None else None),
+        max_root_chord_m=(max_root_mm / 1000.0 if max_root_mm is not None else None),
+        min_tip_chord_m=(min_tip_mm / 1000.0 if min_tip_mm is not None else None),
+        max_tip_chord_m=(max_tip_mm / 1000.0 if max_tip_mm is not None else None),
+        min_span_m=(min_span_mm / 1000.0 if min_span_mm is not None else None),
+        max_span_m=(max_span_mm / 1000.0 if max_span_mm is not None else None),
+        min_sweep_angle_deg=min_sweep_deg,
+        max_sweep_angle_deg=max_sweep_deg,
+        min_thickness_m=(min_thickness_mm / 1000.0 if min_thickness_mm is not None else None),
+        max_thickness_m=(max_thickness_mm / 1000.0 if max_thickness_mm is not None else None),
+        use_analytic_preopt=analytic_preopt,
+        use_openrocket_sim=openrocket_preopt,
+        analytic_only_then_cfd=analytic_only_cfd,
         cg_x_m=cg_m,
         domain_mode=mode,
         enclosure_shape=EnclosureShape(shape),
@@ -824,6 +1033,17 @@ def optimize_fins(
         export_best_cad=not no_cad,
         resume=resume,
     )
+    eps_desc = (
+        "swept_centroid (eps = C_x/c_r - 0.25)"
+        if cfg.flutter_epsilon_mode == "swept_centroid"
+        else "symmetric (eps = 0.25, Y = 270.92 kPa)"
+    )
+    console.print(
+        f"[bold cyan]Fin Flutter Model (Updated NACA TN 4197 / Bennett PoF #615):[/] "
+        f"{FLUTTER_FORMULA_DISPLAY}\n"
+        f"  [dim]Active mode: {eps_desc} | G_E = {shear_modulus_gpa:g} GPa | "
+        f"Min FOS = {min_flutter_fos:g}[/]"
+    )
     res = run_fin_optimization(
         ork_path=ork_file,
         output_dir=target_dir,
@@ -831,10 +1051,11 @@ def optimize_fins(
         progress_callback=lambda msg, frac: console.print(f"[cyan][{int(frac*100):3d}%][/] {msg}"),
     )
 
+    thick_mode = "Thickness Optimized" if "thickness" in active_params else "Thickness Locked"
     table = Table(
         title=(
             f"Fin Optimization Results: {rocket.name} "
-            f"(Target Stage: {res.target_stage_name}, Thickness Locked)"
+            f"(Target Stage: {res.target_stage_name}, {thick_mode})"
         )
     )
     table.add_column("Sim", justify="right", style="cyan")
@@ -846,6 +1067,7 @@ def optimize_fins(
     table.add_column("Sweep (°)", justify="right")
     table.add_column("Thick (mm)", justify="right")
     table.add_column("SM (cal)", justify="right")
+    table.add_column("Flutter FOS", justify="right")
     table.add_column("Cd Total", justify="right", style="bold")
     table.add_column("ΔCd %", justify="right")
 
@@ -855,6 +1077,9 @@ def optimize_fins(
         delta_pct = ((ev.cd_total - base_cd) / max(base_cd, 1e-9)) * 100.0
         is_best = ev.sim_index == res.best_eval.sim_index
         cd_str = f"[green]{ev.cd_total:.5f}[/]" if is_best else f"{ev.cd_total:.5f}"
+        fos_str = (
+            f"{ev.stability.flutter_fos:.2f}" if ev.stability.flutter_fos is not None else "—"
+        )
         table.add_row(
             str(ev.sim_index),
             ev.phase,
@@ -865,6 +1090,7 @@ def optimize_fins(
             f"{c.sweep_angle_deg:.1f}",
             f"{c.thickness*1000:.2f}",
             f"{ev.stability.static_margin_cal:.2f}",
+            fos_str,
             cd_str,
             f"{delta_pct:+.2f}%",
         )
@@ -878,11 +1104,41 @@ def optimize_fins(
         console.print(
             f"  Component Split: Airframe Cd = {air_cd:.5f} | Fins Cd = {res.best_eval.cd_fins:.5f}"
         )
+    if mach > 1.0:
+        mc_diag = compute_mach_cone_diagnostics(mach, res.best_eval.candidate.sweep_angle_deg)
+        le_tag = "subsonic LE" if mc_diag.is_subsonic_leading_edge else "supersonic LE"
+        console.print(
+            f"  Mach-Cone Check: Lambda_Mach={mc_diag.mach_cone_sweep_deg:.2f} deg, "
+            f"LE={mc_diag.sweep_angle_deg:.2f} deg -> M_n={mc_diag.normal_mach:.3f} ({le_tag})"
+        )
+    if res.coupled_full_stack_sm_cal is not None:
+        sm_style = "bold yellow" if res.coupled_full_stack_sm_cal < min_sm else "dim"
+        console.print(
+            f"  [{sm_style}]Full-Stack SM:[/]   {res.coupled_full_stack_sm_cal:.3f} cal "
+            f"(all stages coupled; target >= {min_sm:.2f} cal)"
+        )
+    ge_rows = compute_flutter_thickness_sensitivity(
+        res.best_eval.candidate,
+        mach=mach,
+        altitude_m=altitude_m,
+        target_fos=(min_flutter_fos if min_flutter_fos > 0.0 else 2.0),
+        epsilon_mode=cfg.flutter_epsilon_mode,
+    )
+    ge_summary = ", ".join(
+        f"{r.shear_modulus_gpa:g} GPa->{r.required_thickness_mm:.2f} mm" for r in ge_rows
+    )
+    console.print(f"  G_E Sizing:     {ge_summary}")
     if res.locked_mesh is not None:
         lm = res.locked_mesh
         console.print(
             f"  Locked Mesh:    preset={lm.mesh_preset.value}, scale={lm.mesh_scale:.4f}, "
             f"y+={lm.target_yplus:.2f}, L{lm.optimal_level}/{lm.finest_level}"
+        )
+    if res.analytic_preopt is not None:
+        ap = res.analytic_preopt
+        console.print(
+            f"  Pre-Opt:        engine={ap.engine}, evals={ap.evaluations}, "
+            f"Cd {ap.baseline_cd:.5f} -> {ap.best_cd:.5f} ({ap.elapsed_sec:.2f}s)"
         )
     console.print(f"  Optimized .ork: {res.optimized_ork_path}")
     console.print(f"  Summary CSV:    {res.summary_csv_path}")
@@ -893,3 +1149,332 @@ def optimize_fins(
     console.print(f"  Report MD:      {res.report_md_path}")
     if res.best_step_path is not None:
         console.print(f"  Best CFD STEP:  {res.best_step_path}")
+
+
+@main.group()
+def work() -> None:
+    """Inspect, open, run, and register custom .work project files."""
+
+
+@work.command("open")
+@click.argument("work_file", type=click.Path(exists=True, path_type=Path))
+def work_open(work_file: Path) -> None:
+    """Open a .work project file in the ork2cfd desktop GUI."""
+    from .gui.app import launch_gui
+
+    launch_gui(initial_work=work_file)
+
+
+@work.command("inspect")
+@click.argument("work_file", type=click.Path(exists=True, path_type=Path))
+def work_inspect(work_file: Path) -> None:
+    """Display saved rocket, flight, CAD, and optimization details from a .work file."""
+    proj = load_work_file(work_file)
+    cfg = proj.pipeline_config
+
+    table = Table(title=f"ork2cfd Project (.work): {proj.project_name}")
+    table.add_column("Field", style="cyan", no_wrap=True)
+    table.add_column("Value")
+
+    table.add_row("Work File", str(proj.source_path or work_file))
+    ver_str = f"v{proj.schema_version} (ork2cfd {proj.app_version or '?'})"
+    table.add_row("Schema / App Version", ver_str)
+    table.add_row("Saved At (UTC)", proj.saved_at or "-")
+    table.add_row("OpenRocket (.ork)", str(proj.ork_file) if proj.ork_file else "(none)")
+    table.add_row("Output Directory", str(proj.output_dir) if proj.output_dir else "(auto)")
+    table.add_row("Stage Selection", cfg.stage_selection)
+    table.add_row(
+        "Flight Point",
+        f"Mach {cfg.flight.mach:.3f} | Alt {cfg.flight.altitude_m:.1f} m | "
+        f"AoA {cfg.flight.aoa_deg:.2f}° | y+ {cfg.flight.target_yplus:.2f}",
+    )
+    table.add_row(
+        "Solver & Mesh",
+        f"Regime={cfg.flight.regime_override.value} | Preset={cfg.flight.mesh_preset.value} | "
+        f"Cores={cfg.flight.cores} | Iters={cfg.flight.iterations}",
+    )
+    table.add_row(
+        "Domain & CAD",
+        f"Mode={cfg.domain.mode.value} | Shape={cfg.domain.shape.value} | "
+        f"BOI={cfg.domain.boi.enabled} | Blunt={cfg.cad.tip_blunt_radius_m*1000:.2f} mm",
+    )
+    table.add_row(
+        "Deliverables",
+        f"STEP={cfg.deliverables.export_step}, RocketSTEP={cfg.deliverables.export_rocket_step}, "
+        f"STL={cfg.deliverables.export_stl}, Verify={cfg.deliverables.export_verification}, "
+        f"Scripts={cfg.deliverables.generate_scripts}, WBPJ={cfg.deliverables.build_wbpj}, "
+        f"AutoCFD={cfg.deliverables.auto_run_cfd}",
+    )
+    table.add_row(
+        "Mesh Convergence",
+        f"Enabled={cfg.mesh_convergence.enabled} "
+        f"(tol={cfg.mesh_convergence.cd_rel_tol*100:.2f}%, "
+        f"levels={cfg.mesh_convergence.max_levels})",
+    )
+    table.add_row(
+        "Fin Optimization",
+        f"Target={proj.fin_optimization.target_stage_key} | "
+        f"MaxSims={proj.fin_optimization.max_sims} | "
+        f"MinSM={proj.fin_optimization.min_static_margin_cal:.2f} cal",
+    )
+    if proj.last_run is not None:
+        cd_s = f"{proj.last_run.last_cd:.5f}" if proj.last_run.last_cd is not None else "-"
+        table.add_row(
+            "Last Run",
+            f"{proj.last_run.timestamp or '-'} | Cd={cd_s} | {proj.last_run.notes}",
+        )
+    console.print(table)
+
+
+@work.command("run")
+@click.argument("work_file", type=click.Path(exists=True, path_type=Path))
+@click.option("-o", "--output", "out_dir", type=click.Path(path_type=Path), default=None)
+@click.option("--run-cfd/--no-run-cfd", default=None, help="Override auto_run_cfd from .work.")
+def work_run(work_file: Path, out_dir: Path | None, run_cfd: bool | None) -> None:
+    """Execute the ork2cfd pipeline using all settings loaded from a .work project file."""
+    from dataclasses import replace
+
+    proj = load_work_file(work_file)
+    if proj.ork_file is None or not proj.ork_file.exists():
+        raise click.ClickException(
+            f"The .ork file referenced by '{work_file.name}' was not found: {proj.ork_file}"
+        )
+
+    cfg = proj.pipeline_config
+    if run_cfd is not None:
+        cfg = replace(cfg, deliverables=replace(cfg.deliverables, auto_run_cfd=run_cfd))
+
+    target_dir = (
+        out_dir
+        or proj.output_dir
+        or (proj.ork_file.parent / f"{sanitize_stem(proj.project_name)}_cfd")
+    )
+    res = run_pipeline(
+        ork_path=proj.ork_file,
+        output_dir=target_dir,
+        config=cfg,
+        progress_callback=lambda msg, frac: console.print(f"[cyan][{int(frac*100):3d}%][/] {msg}"),
+    )
+    console.print(f"[bold green]Done![/] Output directory: {res.output_dir}")
+    if res.work_file_path is not None:
+        console.print(f"  Project .work: {res.work_file_path}")
+    if res.run_log_path is not None:
+        console.print(f"  Run Log:       {res.run_log_path}")
+
+
+@work.command("register")
+def work_register() -> None:
+    """Register the custom .work file extension in Windows Explorer (current user)."""
+    ok, msg = register_work_extension_windows()
+    if ok:
+        console.print(f"[green]{msg}[/]")
+    else:
+        raise click.ClickException(msg)
+
+
+@work.command("unregister")
+def work_unregister() -> None:
+    """Remove the custom .work file extension association from Windows Explorer."""
+    ok, msg = unregister_work_extension_windows()
+    if ok:
+        console.print(f"[green]{msg}[/]")
+    else:
+        raise click.ClickException(msg)
+
+
+@main.command()
+@click.option("--bugs", is_flag=True, default=False, help="Show persistent bug/error log entries.")
+@click.option("--tail", type=int, default=40, show_default=True, help="Number of entries to show.")
+@click.option("--path", "show_path", is_flag=True, default=False, help="Print log file paths.")
+@click.option(
+    "--export",
+    "export_zip",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Export a .zip debug bundle containing system info, run log, and bug log.",
+)
+def logs(bugs: bool, tail: int, show_path: bool, export_zip: Path | None) -> None:
+    """Inspect or export ork2cfd inbuilt run logs and persistent bug logs."""
+    run_log = get_run_log()
+
+    if export_zip is not None:
+        out_zip = run_log.export_debug_bundle(export_zip)
+        console.print(f"[bold green]Debug bundle exported:[/] {out_zip}")
+        return
+
+    if show_path:
+        console.print(f"[bold]Log Directory:[/] {run_log.log_dir}")
+        console.print(f"[bold]Session Log:[/]   {run_log.session_log_path}")
+        console.print(f"[bold]Bug Log:[/]       {run_log.bug_log_path}")
+        return
+
+    if bugs:
+        entries = run_log.read_bug_log(limit=max(1, tail))
+        if not entries:
+            console.print("[green]No bugs/errors recorded in the persistent bug log.[/]")
+            return
+        console.print(f"[bold red]Persistent Bug Log ({len(entries)} entries):[/]")
+        for e in entries:
+            console.print(e.format_line(include_traceback=True))
+        return
+
+    # Show latest non-empty session log file on disk (or current session)
+    log_files = sorted(
+        run_log.log_dir.glob("ork2cfd_run_*.log"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    target_log = log_files[0] if log_files else run_log.session_log_path
+    console.print(f"[bold cyan]Run Log:[/] {target_log}")
+    if target_log.exists():
+        lines = target_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        for ln in lines[-max(1, tail) :]:
+            console.print(ln)
+    else:
+        console.print("[yellow]No run log entries yet.[/]")
+
+
+@main.command()
+@click.argument("output_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+def post(output_dir: Path) -> None:
+    """Generate Mach, Static Pressure, Velocity+Streamlines, Residual PNGs & HDF5 force split."""
+    import json as _json
+
+    from .ansys.hdf5_forces import extract_directory_force_decomposition
+    from .ansys.post_plots import generate_post_images
+
+    outputs = generate_post_images(output_dir)
+    console.print(
+        f"[bold green]Generated {len(outputs)} post-processing images in {output_dir}:[/]"
+    )
+    for kind, path in outputs.items():
+        console.print(f"  {kind:20s}: {path.name}")
+
+    try:
+        decomp = extract_directory_force_decomposition(output_dir)
+    except Exception as exc:
+        console.print(f"[dim]HDF5 pressure/viscous split skipped: {exc}[/]")
+        return
+
+    split_json = output_dir / "hdf5_force_split.json"
+    split_json.write_text(_json.dumps(decomp.to_dict(), indent=2), encoding="utf-8")
+    err_txt = (
+        f" | Reconciliation Err: {decomp.reconciliation_err_pct:.3f}%"
+        if decomp.reconciliation_err_pct is not None
+        else ""
+    )
+    ftbl = Table(
+        title=(
+            f"HDF5 Pressure vs Viscous Drag Decomposition "
+            f"(shear_sign={decomp.shear_sign:+.0f}{err_txt})"
+        )
+    )
+    ftbl.add_column("Zone", style="cyan")
+    ftbl.add_column("Cd Pressure", justify="right")
+    ftbl.add_column("Cd Viscous", justify="right")
+    ftbl.add_column("Cd Total", justify="right", style="bold")
+    ftbl.add_column("Fp (N)", justify="right")
+    ftbl.add_column("Fv (N)", justify="right")
+    ftbl.add_column("F Total (N)", justify="right")
+    for z in (*decomp.zones, *decomp.stage_fin_splits):
+        ftbl.add_row(
+            z.zone,
+            f"{z.cd_pressure:.5f}",
+            f"{z.cd_viscous:.5f}",
+            f"{z.cd_total:.5f}",
+            f"{z.force_pressure_n:.2f}",
+            f"{z.force_viscous_n:.2f}",
+            f"{z.force_total_n:.2f}",
+        )
+    console.print(ftbl)
+    console.print(f"  HDF5 Force Split JSON: {split_json.name}")
+
+
+@main.command("sweep-videos")
+@click.argument("output_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option(
+    "--vars",
+    "variables",
+    default="velocity,pressure,density",
+    show_default=True,
+    help="Comma-separated sweep variables (velocity, pressure, density, mach).",
+)
+@click.option("--frames", type=int, default=270, show_default=True, help="Frames per video.")
+@click.option("--fps", type=int, default=30, show_default=True, help="Video framerate.")
+@click.option("--width", type=int, default=1280, show_default=True, help="Video width (px).")
+@click.option("--height", type=int, default=720, show_default=True, help="Video height (px).")
+def sweep_videos(
+    output_dir: Path,
+    variables: str,
+    frames: int,
+    fps: int,
+    width: int,
+    height: int,
+) -> None:
+    """Render 3D axial sweep MP4 videos (Velocity, Pressure, Density) via ANSYS CFD-Post."""
+    from .ansys.sweep_video import generate_sweep_videos
+
+    var_tuple = tuple(v.strip().lower() for v in variables.split(",") if v.strip())
+    videos = generate_sweep_videos(
+        output_dir,
+        variables=var_tuple,
+        n_frames=frames,
+        fps=fps,
+        width=width,
+        height=height,
+        log_callback=lambda msg: console.print(f"[cyan]{msg}[/]"),
+    )
+    console.print(f"[bold green]Generated {len(videos)} sweep video(s) in {output_dir}:[/]")
+    for vname, vpath in videos.items():
+        console.print(f"  {vname:12s}: {vpath}")
+
+
+@main.command("ansys-gradients")
+@click.argument("output_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--width", type=int, default=3840, show_default=True, help="Image width (px).")
+@click.option("--height", type=int, default=2160, show_default=True, help="Image height (px).")
+def ansys_gradients(output_dir: Path, width: int, height: int) -> None:
+    """Render 4K ANSYS CFD-Post Pressure Gradient & Velocity Gradient PNGs."""
+    from .ansys.ansys_gradients import generate_ansys_gradient_images
+
+    images = generate_ansys_gradient_images(
+        output_dir,
+        width=width,
+        height=height,
+        log_callback=lambda msg: console.print(f"[cyan]{msg}[/]"),
+    )
+    console.print(f"[bold green]Generated {len(images)} ANSYS gradient PNGs in {output_dir}:[/]")
+    for kname, kpath in images.items():
+        console.print(f"  {kname:26s}: {kpath}")
+
+
+@main.command("report")
+@click.argument("target_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option(
+    "--all-runs/--single-run",
+    default=None,
+    help="Generate a consolidated multi-run PDF across subdirectories, or single-run PDF.",
+)
+@click.option(
+    "-o",
+    "--output",
+    "out_pdf",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Optional destination PDF path.",
+)
+def report(target_dir: Path, all_runs: bool | None, out_pdf: Path | None) -> None:
+    """Generate a single consolidated PDF (or single-run PDF) summarizing achievements & regimes."""
+    from .ansys.report_pdf import generate_all_runs_pdf_report, generate_run_pdf_report
+
+    tdir = target_dir.resolve()
+    has_direct = (
+        (tdir / "cfd_summary.json").exists()
+        or (tdir / "optimization_history.json").exists()
+    )
+    use_all = (not has_direct) if all_runs is None else bool(all_runs)
+    if use_all:
+        pdf_path = generate_all_runs_pdf_report(tdir, out_pdf=out_pdf)
+    else:
+        pdf_path = generate_run_pdf_report(tdir, out_pdf=out_pdf)
+    console.print(f"[bold green]Generated PDF report:[/] {pdf_path}")

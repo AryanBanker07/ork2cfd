@@ -36,17 +36,21 @@ if not existing_groups and centroids_map:
             mid = face.EvalMid().Point
             all_faces.append((face, (mid.X, mid.Y, mid.Z)))
 
+    used_faces = set()
     for zone_name, targets in centroids_map.items():
         matched = []
         for tx, ty, tz in targets:
             best_face = None
             best_d2 = 1e9
             for face, (fx, fy, fz) in all_faces:
+                if face in used_faces:
+                    continue
                 d2 = (fx - tx) ** 2 + (fy - ty) ** 2 + (fz - tz) ** 2
                 if d2 < best_d2:
                     best_d2 = d2
                     best_face = face
-            if best_face is not None and best_d2 < 0.05:
+            if best_face is not None and best_d2 < 0.0025:
+                used_faces.add(best_face)
                 matched.append(best_face)
         if matched:
             Selection.Create(matched).CreateAGroup(zone_name)

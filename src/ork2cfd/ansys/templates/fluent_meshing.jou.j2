@@ -66,19 +66,47 @@
 (%wf-set-var "Generate the Surface Mesh" "CFDSurfaceMeshControls.CurvatureNormalAngle" 12.0)
 (%wf-execute-task "Generate the Surface Mesh")
 
-{% if domain.mode.value == "fluid_domain" %}
+{% set has_voids = (domain.mode.value == "fluid_domain" or symmetry_multiplier <= 1.01) %}
+{% set bnd_labels = [] %}
+{% set bnd_types = [] %}
+{% set rocket_zones_mesh = [] %}
+{% if zone_names %}
+{% for zn in zone_names %}
+{% if "boi_" not in zn %}
+{% set _ = bnd_labels.append(zn) %}
+{% if "rocket_" in zn %}{% set _ = rocket_zones_mesh.append(zn) %}{% endif %}
+{% if "farfield" in zn %}{% set _ = bnd_types.append(solver_rec.farfield_bc_type) %}
+{% elif "inlet" in zn %}{% set _ = bnd_types.append(solver_rec.farfield_bc_type if solver_rec.energy_enabled else "velocity-inlet") %}
+{% elif "outlet" in zn %}{% set _ = bnd_types.append(solver_rec.outlet_bc_type) %}
+{% elif "symmetry" in zn %}{% set _ = bnd_types.append("symmetry") %}
+{% else %}{% set _ = bnd_types.append("wall") %}
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% if has_voids %}
 (%wf-set-var "Describe Geometry" "SetupType" "The geometry consists of both fluid and solid regions and/or voids")
 (%wf-set-var "Describe Geometry" "CappingRequired" "No")
 (%wf-execute-task "Describe Geometry")
+{% if zone_names and bnd_labels %}
+(%wf-set-var "Update Boundaries" "SelectionType" "label")
+(%wf-set-var "Update Boundaries" "BoundaryLabelList" '({% for l in bnd_labels %}"{{ l }}"{% if not loop.last %} {% endif %}{% endfor %}))
+(%wf-set-var "Update Boundaries" "BoundaryLabelTypeList" '({% for t in bnd_types %}"{{ t }}"{% if not loop.last %} {% endif %}{% endfor %}))
+{% endif %}
 (%wf-execute-task "Update Boundaries")
 (%wf-set-var "Create Regions" "NumberOfFlowVolumes" 0)
 (%wf-execute-task "Create Regions")
-(%wf-set-var "Update Regions" "OldRegionNameList" '("dead0"))
-(%wf-set-var "Update Regions" "RegionTypeList" '("dead"))
+(%wf-set-var "Update Regions" "RegionNameList" '("fluid_domain-fluid_domain" "dead0"))
+(%wf-set-var "Update Regions" "RegionTypeList" '("fluid" "dead"))
 (%wf-execute-task "Update Regions")
 {% else %}
 (%wf-set-var "Describe Geometry" "SetupType" "The geometry consists of only fluid regions with no voids")
 (%wf-execute-task "Describe Geometry")
+{% if zone_names and bnd_labels %}
+(%wf-set-var "Update Boundaries" "SelectionType" "label")
+(%wf-set-var "Update Boundaries" "BoundaryLabelList" '({% for l in bnd_labels %}"{{ l }}"{% if not loop.last %} {% endif %}{% endfor %}))
+(%wf-set-var "Update Boundaries" "BoundaryLabelTypeList" '({% for t in bnd_types %}"{{ t }}"{% if not loop.last %} {% endif %}{% endfor %}))
+{% endif %}
 (%wf-execute-task "Update Boundaries")
 (%wf-execute-task "Update Regions")
 {% endif %}
@@ -90,6 +118,12 @@
 (%wf-set-var "Add Boundary Layers" "FirstHeight" {{ "%.8e" | format(bl.first_layer_thickness_m) }})
 (%wf-set-var "Add Boundary Layers" "NumberOfLayers" {{ bl.prism_layers }})
 (%wf-set-var "Add Boundary Layers" "Rate" {{ bl.prism_growth_rate }})
+{% if rocket_zones_mesh %}
+(%wf-set-var "Add Boundary Layers" "FaceScope.GrowOn" "selected-labels")
+(%wf-set-var "Add Boundary Layers" "BlLabelList" '({% for rz in rocket_zones_mesh %}"{{ rz }}"{% if not loop.last %} {% endif %}{% endfor %}))
+{% else %}
+(%wf-set-var "Add Boundary Layers" "FaceScope.GrowOn" "only-walls")
+{% endif %}
 (%wf-add-child-and-update "Add Boundary Layers")
 (%wf-execute-task "Add Boundary Layers")
 

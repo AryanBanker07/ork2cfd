@@ -12,17 +12,26 @@ from ..models.rocket import RocketModel
 def _symmetry_instancing_hint(domain_mode: DomainMode, sym_multiplier: float) -> str:
     """Return CFD-Post Instancing Transform guidance tailored to the active symmetry mode."""
     copies = max(1, int(round(sym_multiplier)))
-    if domain_mode == DomainMode.SYMMETRY_HALF:
+    if domain_mode == DomainMode.SYMMETRY_HALF or (
+        domain_mode == DomainMode.SYMMETRY_HALF_SECTOR and copies == 2
+    ):
         return (
             "Right-click **Default Transform → Edit → Instancing Transform**, enable **Apply "
             "Reflection** across the **XY plane (Z = 0)** to mirror into the full 360° vehicle."
         )
-    if domain_mode in {DomainMode.SYMMETRY_SECTOR, DomainMode.SYMMETRY_HALF_SECTOR}:
+    if domain_mode == DomainMode.SYMMETRY_SECTOR and copies > 1:
         return (
             f"Right-click **Default Transform → Edit → Instancing Transform**, set **Number of "
-            f"Copies = {copies}** around the **X-axis** ({360.0 / copies:.1f}° step"
-            + (" + mirror" if domain_mode == DomainMode.SYMMETRY_HALF_SECTOR else "")
-            + ") to display the complete 360° rocket."
+            f"Copies = {copies}** around the **X-axis** ({360.0 / copies:.1f}° step) "
+            "to display the complete 360° rocket."
+        )
+    if domain_mode == DomainMode.SYMMETRY_HALF_SECTOR and copies > 2:
+        rot_copies = max(1, copies // 2)
+        return (
+            f"Right-click **Default Transform → Edit → Instancing Transform**, enable **Apply "
+            f"Reflection** across the local symmetry plane and set **Number of Copies = "
+            f"{rot_copies}** around the **X-axis** ({360.0 / rot_copies:.1f}° step) "
+            "to display the complete 360° rocket."
         )
     return "Full 360° geometry is already solved — no Instancing Transform copy is needed."
 
@@ -120,6 +129,7 @@ def build_ansys_next_steps_markdown(
             f"(full `S_ref = {rocket.reference_area:.8f} m²`, "
             f"divisor `{sym_multiplier:g}`) |\n"
             f"| **Length (`L_ref`)** | `{rocket.total_length:.4f} m` |\n"
+            "| **Pressure (`p_ref`)** | `0.0 Pa` (gauge; operating pressure = `p_inf`) |\n"
             f"| **Velocity (`V_inf`)** | `{bl.velocity_m_s:.2f} m/s` (Mach `{mach}`) |\n"
             f"| **Density (`rho_inf`)** | `{bl.atmosphere.density_kg_m3:.6f} kg/m³` |\n"
         )
@@ -227,7 +237,7 @@ def build_ansys_next_steps_markdown(
         ),
         (
             "   - Switch to **`Moments...`**, Center **`(0, 0, 0)`**, Axis **`(0, 0, 1)`**: "
-            "Center of Pressure `X_CP = -M_z / F_N` (m aft of nose tip)."
+            "Center of Pressure `X_CP = +M_z / F_N` (m aft of nose tip)."
         ),
         sym_force_note,
         "",

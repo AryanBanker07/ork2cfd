@@ -94,7 +94,8 @@ def test_cli_inspect_calc_bl_and_convert(synthetic_ork_file: Path, tmp_path: Pat
     from ork2cfd.models import DEFAULT_SOLVER_ITERATIONS, default_fluent_cores
 
     run_txt = (out_dir / "run_fluent.py").read_text(encoding="utf-8")
-    assert f"CORES = {default_fluent_cores()}" in run_txt
+    assert f'or {default_fluent_cores()}' in run_txt
+    assert "ORK2CFD_CORES" in run_txt
     assert f"ITERATIONS = {DEFAULT_SOLVER_ITERATIONS}" in run_txt
     norm_out = " ".join(res_conv.output.split())
     assert "Next Steps" in norm_out
@@ -145,6 +146,9 @@ def test_help_texts_complete() -> None:
         "opt_min_sm",
         "opt_min_flutter_fos",
         "opt_shear_modulus",
+        "opt_flutter_epsilon_mode",
+        "opt_max_taper_ratio",
+        "opt_max_overhang",
         "opt_verify_final",
         "opt_dry_run",
         "opt_params",
@@ -169,7 +173,7 @@ def test_gui_app_lifecycle_smoke(synthetic_ork_file: Path, tmp_path: Path) -> No
     try:
         assert app._rocket is not None
         assert app._rocket.name == "TestRocket"
-        assert len(app._info_icons) == 44
+        assert len(app._info_icons) == 51
         assert app.var_auto_cfd.get() is False
         assert app.var_mesh_conv.get() is False
         assert app.btn_view_cad is not None
@@ -619,3 +623,109 @@ def test_cli_convert_mesh_convergence_flag(
     assert "Grid Independence:" in cli_res.output
     assert "Optimal L2" in cli_res.output
     assert "MESH_CONV_ENABLED = True" in (out_dir / "run_fluent.py").read_text(encoding="utf-8")
+
+
+def test_package_staleness_detection_and_metadata(
+    synthetic_ork_file: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify ork2cfd_package_meta.json detects stale/modified configs and ignores cores/RAM."""
+    from dataclasses import replace
+
+    from ork2cfd.models import MeshPreset
+    from ork2cfd.pipeline import (
+        PACKAGE_META_FILENAME,
+        package_matches_config,
+        write_package_meta,
+    )
+
+    out_dir = tmp_path / "pkg_meta"
+    out_dir.mkdir()
+    base_cfg = PipelineConfig(
+        domain=DomainConfig(mode=DomainMode.SYMMETRY_SECTOR),
+        flight=FlightCondition(mach=0.80, target_yplus=30.0, mesh_preset=MeshPreset.STANDARD),
+        deliverables=DeliverableConfig(export_step=True, generate_scripts=True, build_wbpj=False),
+    )
+
+    ok, reason = package_matches_config(out_dir, synthetic_ork_file, base_cfg)
+    assert not ok and "missing" in reason
+
+    (out_dir / "run_fluent.py").write_text("# dummy", encoding="utf-8")
+    ok, reason = package_matches_config(out_dir, synthetic_ork_file, base_cfg)
+    assert not ok and "older version" in reason
+
+    meta_path = write_package_meta(out_dir, synthetic_ork_file, base_cfg)
+    assert meta_path == out_dir / PACKAGE_META_FILENAME
+    ok, reason = package_matches_config(out_dir, synthetic_ork_file, base_cfg)
+    assert ok and reason == ""
+
+    # Changing cores or ram_limit_gb must not force CAD/STEP regeneration
+    same_geom_cfg = replace(
+        base_cfg,
+        flight=replace(base_cfg.flight, cores=2, ram_limit_gb=6.0),
+    )
+    assert package_matches_config(out_dir, synthetic_ork_file, same_geom_cfg) == (True, "")
+
+    # Changing domain mode, y+, mesh preset, Mach, or stage must mark package stale
+    for changed_cfg, expected_key in (
+        (
+            replace(base_cfg, domain=replace(base_cfg.domain, mode=DomainMode.SYMMETRY_HALF)),
+            "domain_mode",
+        ),
+        (
+            replace(base_cfg, flight=replace(base_cfg.flight, target_yplus=1.0)),
+            "target_yplus",
+        ),
+        (
+            replace(base_cfg, flight=replace(base_cfg.flight, mesh_preset=MeshPreset.COARSE)),
+            "mesh_preset",
+        ),
+        (
+            replace(base_cfg, flight=replace(base_cfg.flight, mach=1.4)),
+            "mach",
+        ),
+        (
+            replace(base_cfg, stage_selection="stage_1"),
+            "stage_selection",
+        ),
+    ):
+        ok_chg, reason_chg = package_matches_config(out_dir, synthetic_ork_file, changed_cfg)
+        assert not ok_chg and expected_key in reason_chg
+
+    # Full pipeline writes metadata automatically alongside scripts
+    pipe_dir = tmp_path / "full_meta"
+    run_pipeline(
+        ork_path=synthetic_ork_file,
+        output_dir=pipe_dir,
+        config=base_cfg,
+    )
+    assert (pipe_dir / PACKAGE_META_FILENAME).exists()
+    assert package_matches_config(pipe_dir, synthetic_ork_file, base_cfg) == (True, "")
+
+
+def test_wave4_cli_bounds_validation(synthetic_ork_file: Path) -> None:
+    from click.testing import CliRunner
+
+    from ork2cfd.cli import main as cli_main
+
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            cli_main, ["convert", str(synthetic_ork_file), "--blunt-mm", "-1.0"]
+        ).exit_code
+        != 0
+    )
+    assert (
+        runner.invoke(
+            cli_main,
+            ["optimize-fins", str(synthetic_ork_file), "--max-thickness-mm", "60", "--dry-run"],
+        ).exit_code
+        != 0
+    )
+    assert (
+        runner.invoke(
+            cli_main,
+            ["optimize-fins", str(synthetic_ork_file), "--cg-m", "-0.5", "--dry-run"],
+        ).exit_code
+        != 0
+    )

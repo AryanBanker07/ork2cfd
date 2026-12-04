@@ -9,17 +9,20 @@ from ..models.results import AtmosphereState
 _G0 = 9.80665
 _R_AIR = 287.05287
 _GAMMA = 1.4
+_R_EARTH_M = 6356766.0
 _SUTHERLAND_MU0 = 1.716e-5
 _SUTHERLAND_T0 = 273.15
 _SUTHERLAND_S = 110.4
 
-# Standard atmosphere layer bases: (h_base_m, T_base_K, lapse_K_per_m, P_base_Pa)
+# Standard atmosphere layer bases (geopotential m): (h_base_m, T_base_K, lapse_K_per_m, P_base_Pa)
 _ISA_LAYERS: tuple[tuple[float, float, float, float], ...] = (
     (0.0, 288.15, -0.0065, 101325.0),
     (11000.0, 216.65, 0.0, 22632.06),
     (20000.0, 216.65, 0.0010, 5474.889),
     (32000.0, 228.65, 0.0028, 868.0187),
     (47000.0, 270.65, 0.0, 110.9063),
+    (51000.0, 270.65, -0.0028, 66.93887),
+    (71000.0, 214.65, -0.0020, 3.95642),
 )
 
 
@@ -32,8 +35,11 @@ def sutherland_viscosity(temperature_k: float) -> float:
 
 
 def compute_atmosphere(altitude_m: float) -> AtmosphereState:
-    """Compute ISA 1976 atmospheric state at geometric altitude (0 to 50,000 m)."""
-    h = max(-500.0, min(50000.0, altitude_m))
+    """Compute ISA 1976 atmospheric state from geometric altitude (-500 to 84,852 m)."""
+    if not math.isfinite(altitude_m):
+        raise ValueError(f"Altitude must be finite, got {altitude_m!r}.")
+    h_geom = max(-500.0, min(86000.0, float(altitude_m)))
+    h = max(-500.0, min(84852.0, (_R_EARTH_M * h_geom) / (_R_EARTH_M + h_geom)))
 
     layer = _ISA_LAYERS[0]
     for candidate in _ISA_LAYERS:

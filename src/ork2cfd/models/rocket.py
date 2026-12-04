@@ -209,6 +209,8 @@ class RocketModel:
         max_d = self.max_diameter
         for comp in self.all_components:
             for fin in comp.fins:
+                if fin.fin_count <= 0 or fin.span <= 0.0:
+                    continue
                 local_r = max(
                     comp.radius_at_local_x(max(0.0, fin.root_le_x)),
                     comp.radius_at_local_x(min(comp.length, fin.root_te_x)),
@@ -232,6 +234,16 @@ class RocketModel:
         for comp in self.all_components:
             fins.extend(comp.fins)
         return tuple(fins)
+
+    @property
+    def all_rail_buttons(self) -> tuple[RailButton, ...]:
+        """Flat tuple of all rail buttons across all stages."""
+        return tuple(rb for comp in self.all_components for rb in comp.rail_buttons)
+
+    @property
+    def all_launch_lugs(self) -> tuple[LaunchLug, ...]:
+        """Flat tuple of all launch lugs across all stages."""
+        return tuple(lug for comp in self.all_components for lug in comp.launch_lugs)
 
     @property
     def stage_count(self) -> int:
@@ -297,7 +309,7 @@ class RocketModel:
         n_stages = len(self.stages)
         if n_stages == 0:
             return []
-        if sel in {"", "all"} or n_stages <= 1:
+        if sel in {"", "all"}:
             return list(range(n_stages))
         if sel == "sustainer":
             return [0]
@@ -327,11 +339,13 @@ class RocketModel:
 
     def select_stages(self, selection: str = "all") -> RocketModel:
         """Return a sub-model with selected stages and re-zeroed axial coordinates."""
-        sel = selection.strip().lower()
-        if sel in {"", "all"} or len(self.stages) <= 1:
+        indices = self.resolve_stage_indices(selection)
+        if indices == list(range(len(self.stages))) and (
+            not self.stages or abs(self.stages[0].axial_start) < 1e-9
+        ):
             return self
 
-        chosen = [self.stages[idx] for idx in self.resolve_stage_indices(selection)]
+        chosen = [self.stages[idx] for idx in indices]
 
         offset = chosen[0].axial_start
         shifted_stages: list[Stage] = []
@@ -393,6 +407,8 @@ class RocketModel:
 
     def radius_at_x(self, x: float) -> float:
         """Evaluate exact outer body radius in meters at global axial station x."""
+        if not math.isfinite(x):
+            return 0.0
         comps = self.all_components
         if not comps:
             return 0.0

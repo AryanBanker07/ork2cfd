@@ -24,6 +24,10 @@ def compute_boundary_layer(
     domain_mode: DomainMode = DomainMode.FLUID_DOMAIN,
 ) -> BoundaryLayerReport:
     """Calculate Reynolds numbers, first prism layer height for target y+, and cell budget."""
+    if not math.isfinite(flight.mach):
+        raise ValueError(f"Mach number must be finite, got {flight.mach!r}.")
+    if not math.isfinite(flight.target_yplus):
+        raise ValueError(f"Target y+ must be finite, got {flight.target_yplus!r}.")
     atmo = compute_atmosphere(flight.altitude_m)
     mach = max(0.01, flight.mach)
     velocity = mach * atmo.speed_of_sound_m_s
@@ -131,19 +135,36 @@ def _estimate_cell_count(
         return int(max(15_000, (rocket.total_length / surf_max) * 180))
 
     sector_scale = 1.0
+    n_sym = rocket.rotational_symmetry_order
     if domain_mode == DomainMode.SYMMETRY_HALF:
         sector_scale = 0.5
     elif domain_mode == DomainMode.SYMMETRY_SECTOR:
-        sector_scale = 1.0 / max(1, rocket.rotational_symmetry_order)
+        sector_scale = 1.0 if n_sym <= 1 else (1.0 / n_sym)
     elif domain_mode == DomainMode.SYMMETRY_HALF_SECTOR:
-        sector_scale = 1.0 / (2.0 * max(1, rocket.rotational_symmetry_order))
+        sector_scale = 1.0 if n_sym <= 1 else (1.0 / (2.0 * n_sym))
 
     d = max(0.02, rocket.max_diameter)
     l_tot = max(0.1, rocket.total_length)
-    fin_area = sum(
-        0.5 * (f.root_chord + f.tip_chord) * f.span * 2.0 * f.fin_count
-        for f in rocket.all_fins
-    )
+    fin_area = 0.0
+    for f in rocket.all_fins:
+        if f.fin_count <= 0 or f.span <= 0.0:
+            continue
+        if f.fin_type == "freeform" and len(f.points) >= 3:
+            poly_a = 0.5 * abs(
+                sum(
+                    f.points[i][0] * f.points[(i + 1) % len(f.points)][1]
+                    - f.points[(i + 1) % len(f.points)][0] * f.points[i][1]
+                    for i in range(len(f.points))
+                )
+            )
+            planform = poly_a if poly_a > 0.0 else 0.5 * f.root_chord * f.span
+        elif f.fin_type == "elliptical":
+            planform = 0.25 * math.pi * max(0.0, f.root_chord) * f.span
+        elif f.fin_type == "tube":
+            planform = math.pi * max(0.0, f.outer_diameter, f.span) * max(0.0, f.root_chord)
+        else:
+            planform = 0.5 * (max(0.0, f.root_chord) + max(0.0, f.tip_chord)) * f.span
+        fin_area += planform * 2.0 * f.fin_count
     wetted_area = math.pi * d * l_tot + fin_area
     surface_faces = max(2_000, int((wetted_area / (surf_max * surf_max)) * 1.4))
     prism_cells = surface_faces * prism_layers

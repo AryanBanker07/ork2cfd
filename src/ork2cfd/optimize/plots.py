@@ -9,9 +9,15 @@ import numpy as np
 from scipy.interpolate import griddata
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib import colormaps  # noqa: E402
+from matplotlib.axes import Axes  # noqa: E402
+from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
+from matplotlib.cm import ScalarMappable  # noqa: E402
+from matplotlib.colors import Normalize  # noqa: E402
+from matplotlib.figure import Figure  # noqa: E402
 from matplotlib.patches import Polygon  # noqa: E402
 
+from ..ansys.post_plots import compute_mach_plot_range_and_levels  # noqa: E402
 from ..models.rocket import FinCrossSection, FinSet, RocketModel  # noqa: E402
 from .models import SimEvaluation  # noqa: E402
 
@@ -32,7 +38,7 @@ def _decode_zone_names(raw_names) -> list[str]:
 
 
 def _draw_rocket_oml_polygon(
-    ax: plt.Axes,
+    ax: Axes,
     rocket: RocketModel,
     *,
     facecolor: str = "#1f2937",
@@ -171,8 +177,12 @@ def render_fluent_hdf5_contours(
                 1.4 * 287.058 * np.maximum(temp, 50.0)
             )
             q_dyn = max(0.5 * rho_inf * v_inf * v_inf, 1.0)
-            # In Fluent ideal-gas mode operating_pressure=0 so pres may be absolute static or gauge
-            p_ref_shift = p_inf_pa if float(np.median(pres)) > 0.25 * p_inf_pa else 0.0
+            # Gauge pressure in ideal-gas mode is near 0; legacy operating_pressure=0 is ~p_inf
+            p_ref_shift = (
+                p_inf_pa
+                if (pres.size > 0 and float(np.median(pres)) > 0.25 * p_inf_pa)
+                else 0.0
+            )
             cp_cell = np.clip((pres - p_ref_shift) / q_dyn, -1.2, 1.2)
 
             # Extract meridian +Y vertical slice (+Z >= 0 sector/full compatible)
@@ -216,7 +226,9 @@ def render_fluent_hdf5_contours(
 
         l_tot = max(rocket.total_length, 0.5)
         d_max = max(rocket.max_diameter, 0.05)
-        fig, axes = plt.subplots(2, 2, figsize=(15.0, 9.2), dpi=160)
+        fig = Figure(figsize=(15.0, 9.2), dpi=160)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(2, 2)
         fig.suptitle(title, fontsize=13, fontweight="bold")
 
         # Panel 1: Full-vehicle X-Y Mach contour
@@ -231,13 +243,20 @@ def render_fluent_hdf5_contours(
         xx, yy, zz = _grid_slice_field(
             sx[in_full], sy[in_full], smach[in_full], full_xlim, full_ylim, rocket=rocket
         )
-        m_hi = max(
-            mach_inf * 1.35,
-            float(np.percentile(smach[in_full], 99)) if np.any(in_full) else 1.1,
+        m_lo, m_hi_t, iso_levels, _ext = compute_mach_plot_range_and_levels(
+            mach_inf, smach[in_full] if np.any(in_full) else np.array([mach_inf])
         )
         im0 = ax.contourf(
-            xx, yy, zz, levels=np.linspace(0.0, m_hi, 32), cmap="turbo", extend="both"
+            xx, yy, zz, levels=np.linspace(m_lo, m_hi_t, 32), cmap="turbo", extend="both"
         )
+        if iso_levels:
+            try:
+                cs0 = ax.contour(
+                    xx, yy, zz, levels=iso_levels, colors="white", linewidths=0.65, alpha=0.8
+                )
+                ax.clabel(cs0, inline=True, inline_spacing=4, fmt="%.2f", fontsize=6.5)
+            except Exception:
+                pass
         _draw_rocket_oml_polygon(ax, rocket)
         for fin in rocket.all_fins:
             ax.add_patch(
@@ -250,14 +269,14 @@ def render_fluent_hdf5_contours(
                     zorder=5,
                 )
             )
-        fig.colorbar(im0, ax=ax, label="Mach Number", fraction=0.046, pad=0.04)
+        fig.colorbar(im0, ax=ax, label=f"Mach Number (M∞={mach_inf:.2f})", fraction=0.046, pad=0.04)
         ax.set_title("Full-Rocket Centerline Mach Number")
         ax.set_xlabel("Axial x (m)")
         ax.set_ylabel("Radial y (m)")
         ax.set_xlim(*full_xlim)
         ax.set_ylim(*full_ylim)
 
-        # Panel 2: Zoomed Booster Fin & Wake Mach contour
+        # Panel 2: Zoomed Target Fin & Wake Mach contour
         ax = axes[0, 1]
         x_tip_te = target_fin.global_root_le_x + target_fin.sweep_length + target_fin.tip_chord
         fin_xlim = (
@@ -283,8 +302,16 @@ def render_fluent_hdf5_contours(
             ny=200,
         )
         im1 = ax.contourf(
-            xx_f, yy_f, zz_f, levels=np.linspace(0.0, m_hi, 32), cmap="turbo", extend="both"
+            xx_f, yy_f, zz_f, levels=np.linspace(m_lo, m_hi_t, 32), cmap="turbo", extend="both"
         )
+        if iso_levels:
+            try:
+                cs1 = ax.contour(
+                    xx_f, yy_f, zz_f, levels=iso_levels, colors="white", linewidths=0.65, alpha=0.8
+                )
+                ax.clabel(cs1, inline=True, inline_spacing=4, fmt="%.2f", fontsize=6.5)
+            except Exception:
+                pass
         _draw_rocket_oml_polygon(ax, rocket)
         ax.add_patch(
             Polygon(
@@ -296,14 +323,14 @@ def render_fluent_hdf5_contours(
                 zorder=6,
             )
         )
-        fig.colorbar(im1, ax=ax, label="Mach Number", fraction=0.046, pad=0.04)
-        ax.set_title("Booster Fin & Base Wake Mach Field")
+        fig.colorbar(im1, ax=ax, label=f"Mach Number (M∞={mach_inf:.2f})", fraction=0.046, pad=0.04)
+        ax.set_title("Target Fin & Base Wake Mach Field")
         ax.set_xlabel("Axial x (m)")
         ax.set_ylabel("Radial y (m)")
         ax.set_xlim(*fin_xlim)
         ax.set_ylim(*fin_ylim)
 
-        # Panel 3: Zoomed Booster Fin & Wake Cp contour
+        # Panel 3: Zoomed Target Fin & Wake Cp contour
         ax = axes[1, 0]
         _, _, zz_cp = _grid_slice_field(
             sx[in_fin],
@@ -315,8 +342,14 @@ def render_fluent_hdf5_contours(
             nx=300,
             ny=200,
         )
+        cp_lim = 0.40 if mach_inf >= 1.2 else 0.80
         im2 = ax.contourf(
-            xx_f, yy_f, zz_cp, levels=np.linspace(-0.8, 0.8, 33), cmap="coolwarm", extend="both"
+            xx_f,
+            yy_f,
+            zz_cp,
+            levels=np.linspace(-cp_lim, cp_lim, 33),
+            cmap="coolwarm",
+            extend="both",
         )
         _draw_rocket_oml_polygon(ax, rocket)
         ax.add_patch(
@@ -330,7 +363,7 @@ def render_fluent_hdf5_contours(
             )
         )
         fig.colorbar(im2, ax=ax, label="Cp = (p - p∞) / q∞", fraction=0.046, pad=0.04)
-        ax.set_title("Booster Fin & Base Wake Pressure Coefficient (Cp)")
+        ax.set_title("Target Fin & Base Wake Pressure Coefficient (Cp)")
         ax.set_xlabel("Axial x (m)")
         ax.set_ylabel("Radial y (m)")
         ax.set_xlim(*fin_xlim)
@@ -358,14 +391,14 @@ def render_fluent_hdf5_contours(
         ax.set_aspect("equal", adjustable="box")
         ax.grid(alpha=0.25)
 
-        plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.96])
+        fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
         fig.savefig(out_png, dpi=160)
         return out_png
     except Exception:
         return None
     finally:
         if fig is not None:
-            plt.close(fig)
+            fig.clear()
 
 
 def render_optimization_cd_plot(
@@ -375,6 +408,7 @@ def render_optimization_cd_plot(
     rocket_name: str,
     target_stage_name: str,
     min_sm_cal: float,
+    thickness_locked: bool | None = None,
 ) -> Path:
     """Render a 4-panel Cd vs fin shape & convergence summary plot."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -388,26 +422,40 @@ def render_optimization_cd_plot(
 
     plot_evals = valid_evals or evals
     indices = [e.sim_index for e in plot_evals]
+    rb_indices: list[int] = []
     running_best: list[float] = []
     cur_best = float("inf")
+    require_feasible = bool(feasible)
     for ev in plot_evals:
-        if ev.stability.feasible or cur_best == float("inf"):
+        if not require_feasible or ev.stability.feasible:
             cur_best = min(cur_best, ev.cd_total)
-        running_best.append(cur_best)
+        if cur_best < float("inf"):
+            rb_indices.append(ev.sim_index)
+            running_best.append(cur_best)
 
-    fig, axes = plt.subplots(2, 2, figsize=(15.0, 9.5), dpi=170)
+    fig = Figure(figsize=(15.0, 9.5), dpi=170)
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(2, 2)
     mode_tag = "DRY-RUN PROXY" if best.is_dry_run else "LIVE ANSYS FLUENT"
     div_count = sum(1 for e in evals if e.diverged)
     div_tag = f" | {div_count} diverged excluded" if div_count else ""
     fig.suptitle(
-        f"{rocket_name} ({target_stage_name} Fins) — Whole-Stage/Rocket Cd ({mode_tag}{div_tag})",
+        f"{rocket_name} ({target_stage_name} Fins): Whole-Stage/Rocket Cd ({mode_tag}{div_tag})",
         fontsize=13,
         fontweight="bold",
     )
 
     # Panel 1: Whole-Stage/Rocket Total Cd vs Simulation #
     ax = axes[0, 0]
-    ax.plot(indices, running_best, "--", color="#059669", lw=1.6, label="Running Best (Feasible)")
+    if rb_indices:
+        ax.plot(
+            rb_indices,
+            running_best,
+            "--",
+            color="#059669",
+            lw=1.6,
+            label=("Running Best (Feasible)" if require_feasible else "Running Best"),
+        )
     for ev in plot_evals:
         mk = _CS_MARKERS.get(ev.candidate.cross_section, "o")
         col = "#dc2626" if not ev.stability.feasible else (
@@ -445,8 +493,8 @@ def render_optimization_cd_plot(
     vmin_s, vmax_s = min(sweeps), max(sweeps)
     if abs(vmax_s - vmin_s) < 1e-3:
         vmax_s = vmin_s + 1.0
-    norm = plt.Normalize(vmin=vmin_s, vmax=vmax_s)
-    cmap = plt.get_cmap("viridis")
+    norm = Normalize(vmin=vmin_s, vmax=vmax_s)
+    cmap = colormaps["viridis"]
     for ev, area_c, swp in zip(plot_evals, areas_cm2, sweeps, strict=True):
         mk = _CS_MARKERS.get(ev.candidate.cross_section, "o")
         ax.scatter(
@@ -466,7 +514,7 @@ def render_optimization_cd_plot(
             textcoords="offset points",
             fontsize=8,
         )
-    sm_obj = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+    sm_obj = ScalarMappable(norm=norm, cmap=cmap)
     fig.colorbar(sm_obj, ax=ax, label="LE Sweep Angle (deg)")
     ax.set_title("Stage/Rocket Total Cd vs Fin Area")
     ax.set_xlabel("Single-Fin Planform Area (cm^2)")
@@ -546,6 +594,16 @@ def render_optimization_cd_plot(
     if best.cd_fins is not None:
         airframe_cd = best.cd_total - best.cd_fins
         comp_line = f"\n  (Airframe={airframe_cd:.4f} + Fins={best.cd_fins:.4f})"
+    is_thick_locked = (
+        abs(oc.thickness - bc.thickness) <= 1e-6
+        if thickness_locked is None
+        else thickness_locked
+    )
+    thick_note = (
+        "(locked)"
+        if is_thick_locked
+        else f"({(oc.thickness - bc.thickness) * 1000:+.2f} mm)"
+    )
     summary_txt = (
         f"Lowest-Drag Fin (#{best.sim_index}, {oc.cross_section.value}):\n"
         f"  Stage/Rocket Cd: {best.cd_total:.5f} ({delta_pct:+.2f}%){comp_line}\n"
@@ -553,7 +611,7 @@ def render_optimization_cd_plot(
         f"  Tip Chord:       {oc.tip_chord*1000:.2f} mm\n"
         f"  Height/Span:     {oc.span*1000:.2f} mm\n"
         f"  Sweep Len:       {oc.sweep_length*1000:.2f} mm ({oc.sweep_angle_deg:.1f}°)\n"
-        f"  Thickness:       {oc.thickness*1000:.2f} mm (locked)\n"
+        f"  Thickness:       {oc.thickness*1000:.2f} mm {thick_note}\n"
         f"  Static Marg:     {best.stability.static_margin_cal:.2f} cal"
     )
     ax.text(
@@ -572,18 +630,20 @@ def render_optimization_cd_plot(
             "edgecolor": "#cbd5e1",
         },
     )
-    max_c = max(bc.root_chord, oc.root_chord, oc.sweep_length + oc.tip_chord) * 1.15
-    max_s = max(bc.span, oc.span) * 1.45
-    ax.set_xlim(-max_c, 0.08 * max_c)
-    ax.set_ylim(-0.01, max_s)
+    all_pts = _local_poly(bc) + _local_poly(oc)
+    xs = [p[0] for p in all_pts]
+    ys = [p[1] for p in all_pts]
+    x_span = max(max(xs) - min(xs), 0.05)
+    ax.set_xlim(min(xs) - 0.12 * x_span, max(xs) + 0.12 * x_span)
+    ax.set_ylim(-0.01, max(ys) * 1.48 + 0.03)
     ax.set_aspect("equal", adjustable="box")
-    ax.set_title("Baseline vs Optimized Booster Fin Planform (TE Aligned)")
+    ax.set_title("Baseline vs Optimized Fin Planform (TE Aligned)")
     ax.set_xlabel("Axial from Trailing Edge (m)")
     ax.set_ylabel("Radial Span (m)")
     ax.grid(alpha=0.25)
     ax.legend(loc="lower right", fontsize=8)
 
-    plt.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
     fig.savefig(out_png, dpi=170)
-    plt.close(fig)
+    fig.clear()
     return out_png

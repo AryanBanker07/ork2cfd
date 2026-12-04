@@ -256,12 +256,15 @@
 <script>
 (() => {
   const DATA = JSON.parse(document.getElementById("scene-data").textContent);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[ch]
+  ));
 
   // Populate metrics
   const metricsEl = document.getElementById("metricsGrid");
   for (const [k, v] of DATA.metrics) {
     const div = document.createElement("div");
-    div.innerHTML = `<div class="kv-label">${k}</div><div class="kv-val">${v}</div>`;
+    div.innerHTML = `<div class="kv-label">${esc(k)}</div><div class="kv-val">${esc(v)}</div>`;
     metricsEl.appendChild(div);
   }
 
@@ -270,10 +273,10 @@
   for (const chk of DATA.checks) {
     const tr = document.createElement("tr");
     tr.innerHTML =
-      `<td><code>${chk.name}</code><div style="color:#94a3b8;font-size:10px">${chk.details}</div></td>` +
-      `<td><span class="badge badge-${chk.status}">${chk.status}</span></td>` +
-      `<td><div style="font-family:Consolas,monospace">${chk.measured}</div>` +
-      `<div style="color:#94a3b8;font-size:10px">exp: ${chk.expected}</div></td>`;
+      `<td><code>${esc(chk.name)}</code><div style="color:#94a3b8;font-size:10px">${esc(chk.details)}</div></td>` +
+      `<td><span class="badge badge-${esc(chk.status)}">${esc(chk.status)}</span></td>` +
+      `<td><div style="font-family:Consolas,monospace">${esc(chk.measured)}</div>` +
+      `<div style="color:#94a3b8;font-size:10px">exp: ${esc(chk.expected)}</div></td>`;
     tbody.appendChild(tr);
   }
 
@@ -434,7 +437,7 @@
     row.innerHTML =
       `<input type="checkbox" checked>` +
       `<span class="swatch" style="background:${colCss}"></span>` +
-      `<span class="zone-name" title="${z.name}">${z.name}</span>` +
+      `<span class="zone-name" title="${esc(z.name)}">${esc(z.name)}</span>` +
       `<span class="zone-stat">${z.faces}f · ${z.tris}t · ${z.area.toFixed(3)}m²</span>`;
     const cb = row.querySelector("input");
     cb.addEventListener("change", () => { z.visible = cb.checked; requestRender(); });
@@ -522,7 +525,7 @@
     const cy = Math.cos(yaw), sy = Math.sin(yaw);
     const dir = [cp * sy, sp, cp * cy];
     const eye = [target[0] + dist * dir[0], target[1] + dist * dir[1], target[2] + dist * dir[2]];
-    const up = Math.abs(pitch) > 1.48 ? [0, 0, 1] : [0, 1, 0];
+    const up = Math.abs(pitch) > 1.48 ? [-Math.sign(pitch) * sy, 0, -Math.sign(pitch) * cy] : [0, 1, 0];
     return { eye, up };
   }
 

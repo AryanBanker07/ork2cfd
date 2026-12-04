@@ -260,3 +260,5 @@ def test_cad_viewer_html_scene_json_not_escaped(
     parsed = json.loads(match.group(1))
     assert parsed["zones"]
     assert parsed["checks"]
+    assert "esc(" in html_text
+    assert "Math.sign(pitch)" in html_text

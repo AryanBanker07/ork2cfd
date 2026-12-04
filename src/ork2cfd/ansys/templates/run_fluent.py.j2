@@ -24,7 +24,7 @@ SUMMARY_JSON = BASE_DIR / "cfd_summary.json"
 ROCKET_NAME = {{ rocket.name | tojson }}
 ROCKET_STEM = {{ stem | tojson }}
 ANSYS_VERSION = {{ ansys_version | tojson }}
-CORES = {{ flight.cores }}
+CORES = max(1, int(os.environ.get("ORK2CFD_CORES") or {{ flight.cores }}))
 MACH = {{ flight.mach }}
 MACH_LIST = [{{ flight.mach }}]
 ALTITUDE_M = {{ flight.altitude_m }}
@@ -303,7 +303,7 @@ def _ensure_zone_labels_from_manifest(
 
     for boi_name, cur_obj in list(boi_map.items()):
         active_obj = cur_obj
-        if active_obj != boi_name:
+        if rename_fluid and active_obj != boi_name:
             try:
                 mu.rename_object(old_object_name=active_obj, new_object_name=boi_name)
                 cur_all = [str(o) for o in (mu.get_all_objects() or [])]
@@ -395,7 +395,7 @@ def _label_remeshed_object_from_manifest(
     meshing_session,
     manifest: dict,
     remesh_obj: str,
-) -> list[str]:
+) -> tuple[list[str], bool]:
     """
     Classify separated face zones on the remeshed mesh object into canonical zones.
 
@@ -406,11 +406,11 @@ def _label_remeshed_object_from_manifest(
     """
     mu = _get_meshing_utils(meshing_session)
     if mu is None or not remesh_obj:
-        return []
+        return [], False
 
     zids = [int(z) for z in (mu.get_face_zones_of_object(object_name=remesh_obj) or [])]
     if not zids:
-        return []
+        return [], False
 
     old_lbls = [str(lbl) for lbl in (mu.get_labels(object_name=remesh_obj) or [])]
 
@@ -429,7 +429,7 @@ def _label_remeshed_object_from_manifest(
                     }
                 )
     if not m_faces:
-        return []
+        return [], False
 
     candidates = list(m_faces) + _group_manifest_union_aabbs(m_faces)
 
@@ -439,6 +439,7 @@ def _label_remeshed_object_from_manifest(
     nose_xmax = 0.0
     max_r_nb = 0.0
     check_merged_nose_body = bool(nose_faces and body_faces)
+    merged_nose_body_detected = False
     if check_merged_nose_body:
         nose_xmax = max(float((mf.get("bbox_max_m") or [0.0, 0.0, 0.0])[0]) for mf in nose_faces)
         nose_rmax = max(
@@ -463,6 +464,7 @@ def _label_remeshed_object_from_manifest(
 
     ref_scale = max(L_REF_M, 0.1)
     grouped_zids: dict[str, list[int]] = {}
+    nose_remesh_area = 0.0
 
     for zid in zids:
         _zid, zc, za, zmin, zmax = _extract_zone_props(mu, zid)
@@ -471,6 +473,7 @@ def _label_remeshed_object_from_manifest(
             rad_extent = max(abs(zmin[1]), abs(zmax[1]), abs(zmin[2]), abs(zmax[2]))
             if zmin[0] <= nose_xmax * 0.4 and zmax[0] >= nose_xmax + 0.05 and rad_extent <= max_r_nb * 2.2:
                 grouped_zids.setdefault("rocket_body", []).append(zid)
+                merged_nose_body_detected = True
                 print(f"[ork2cfd]   remesh zone {zid}: area={za:.5f}, x=[{zmin[0]:.3f},{zmax[0]:.3f}] -> rocket_body (merged nose+body)")
                 continue
 
@@ -503,8 +506,14 @@ def _label_remeshed_object_from_manifest(
 
         if best_zone:
             grouped_zids.setdefault(best_zone, []).append(zid)
+            if best_zone == "rocket_nosecone":
+                nose_remesh_area += za
             if zmin is not None and zmax is not None:
                 print(f"[ork2cfd]   remesh zone {zid}: area={za:.5f}, x=[{zmin[0]:.3f},{zmax[0]:.3f}] -> {best_zone}")
+
+    manifest_nose_area = sum(float(mf.get("area_m2", 0.0) or 0.0) for mf in nose_faces)
+    if check_merged_nose_body and manifest_nose_area > 0.0 and nose_remesh_area < 0.5 * manifest_nose_area:
+        merged_nose_body_detected = True
 
     print(
         f"[ork2cfd] Post-remesh face-to-zone classification on '{remesh_obj}':",
@@ -536,7 +545,7 @@ def _label_remeshed_object_from_manifest(
 
     final_labels = sorted(str(lbl) for lbl in (mu.get_labels(object_name=remesh_obj) or []))
     print(f"[ork2cfd] Verified labels on remeshed '{remesh_obj}': {final_labels}")
-    return final_labels
+    return final_labels, merged_nose_body_detected
 
 
 def _apply_local_sizing(
@@ -914,7 +923,7 @@ def _run_meshing(
     manifest: dict,
     active_machs: list[float],
     mesh_scale: float = 1.0,
-) -> tuple[int | None, float | None]:
+) -> tuple[int | None, float | None, bool]:
     """Execute Watertight Geometry workflow, preserve/reconstruct zones, and save mesh."""
     sizes = _scaled_mesh_sizes(mesh_scale)
     if abs(float(mesh_scale) - 1.0) > 1e-9:
@@ -967,8 +976,24 @@ def _run_meshing(
 
     # Generate the Surface Mesh re-tessellates PMDB with 1 zone per body; separate & re-label now
     remesh_obj = fluid_obj
+    merged_nose_body = False
     if mu is not None:
         post_sm_objs = [str(o) for o in (mu.get_all_objects() or [])]
+        leaked_bois = [
+            o for o in post_sm_objs
+            if o not in pre_sm_objs and "boi_" in o.lower()
+        ]
+        if leaked_bois:
+            print(
+                f"[ork2cfd] Removing leaked post-surface-mesh BOI objects before Describe Geometry: {leaked_bois}"
+            )
+            try:
+                if hasattr(mu, "delete_objects"):
+                    mu.delete_objects(object_name_list=leaked_bois)
+                else:
+                    meshing_session.tui.objects.delete(leaked_bois)
+            except Exception as exc:
+                print(f"[ork2cfd] Note deleting leaked BOI objects {leaked_bois}: {exc}")
         new_remesh = [o for o in post_sm_objs if o not in pre_sm_objs and "boi_" not in o.lower()]
         if not new_remesh:
             new_remesh = [
@@ -978,7 +1003,9 @@ def _run_meshing(
         remesh_obj = new_remesh[0] if new_remesh else fluid_obj
         print(f"[ork2cfd] Post-SM objects={post_sm_objs}; active remesh object='{remesh_obj}'")
         _separate_remeshed_zones(meshing_session, mu, manifest, remesh_obj, angle_deg=15.0)
-        post_labels = _label_remeshed_object_from_manifest(meshing_session, manifest, remesh_obj)
+        post_labels, merged_nose_body = _label_remeshed_object_from_manifest(
+            meshing_session, manifest, remesh_obj
+        )
         if post_labels:
             verified_labels = post_labels
 
@@ -1084,10 +1111,10 @@ def _run_meshing(
         raise RuntimeError("Fluent Generate the Volume Mesh failed.")
 
     try:
-        if vol_mesh.InsertNextTask(CommandName="ImproveVolumeMesh"):
-            ivm = wf.TaskObject["Improve Volume Mesh"]
-            ivm.Arguments.set_state({"CellQualityLimit": 0.15})
-            ivm.Execute()
+        inserted = vol_mesh.InsertNextTask(CommandName="ImproveVolumeMesh")
+        ivm = inserted if hasattr(inserted, "Execute") else wf.TaskObject["Improve Volume Mesh"]
+        ivm.Arguments.set_state({"CellQualityLimit": 0.15})
+        ivm.Execute()
     except Exception as exc:
         print(f"[ork2cfd] Improve Volume Mesh note: {exc}")
 
@@ -1122,7 +1149,7 @@ def _run_meshing(
             "running extra mesh quality improvement pass..."
         )
         try:
-            meshing_session.tui.mesh.modify.auto_node_move("*", "*", 0.05, 50, 120, "yes", 5)
+            meshing_session.tui.mesh.modify.auto_node_move(["*"], ["*"], 0.08, 50, 120, "yes", 5)
             if mu is not None:
                 q_res2 = mu.get_cell_quality_limits(
                     cell_zone_name_pattern="*", measure="Orthogonal Quality"
@@ -1151,7 +1178,7 @@ def _run_meshing(
     else:
         meshing_session.tui.file.write_mesh(MESH_FILE.name)
     print(f"[ork2cfd] Saved volume mesh: {MESH_FILE}")
-    return n_cells, min_orth
+    return n_cells, min_orth, merged_nose_body
 
 
 def run_cfd(
@@ -1167,7 +1194,7 @@ def run_cfd(
     if IN_FLUENT_PY:
         meshing_session = globals()["meshing"]
         wf = globals()["workflow"]
-        mesh_cells, min_orth = _run_meshing(
+        mesh_cells, min_orth, merged_nose_body = _run_meshing(
             meshing_session, wf, manifest, active_machs, mesh_scale=mesh_scale
         )
         solver_session = meshing_session.switch_to_solver()
@@ -1180,6 +1207,7 @@ def run_cfd(
             mesh_cells=mesh_cells,
             min_orth_quality=min_orth,
             mesh_scale=mesh_scale,
+            merged_nose_body=merged_nose_body,
         )
 
     import ansys.fluent.core as pyfluent
@@ -1193,7 +1221,7 @@ def run_cfd(
         show_gui=show_gui,
     )
     try:
-        mesh_cells, min_orth = _run_meshing(
+        mesh_cells, min_orth, merged_nose_body = _run_meshing(
             meshing_session,
             meshing_session.workflow,
             manifest,
@@ -1208,6 +1236,7 @@ def run_cfd(
             mesh_cells=mesh_cells,
             min_orth_quality=min_orth,
             mesh_scale=mesh_scale,
+            merged_nose_body=merged_nose_body,
         )
     finally:
         try:
@@ -1254,11 +1283,12 @@ def _split_nose_body_in_solver(
     solver_session,
     manifest: dict,
     solver_zones: list[str],
+    merged_nose_body: bool = False,
 ) -> list[str]:
     """Split tangent-continuous nosecone faces out of rocket_body in Solver if merged."""
     has_nose = any("rocket_nosecone" in z for z in solver_zones)
     body_hits = _match_zones(solver_zones, "rocket_body")
-    if has_nose or not body_hits:
+    if not body_hits or (has_nose and not merged_nose_body):
         return solver_zones
 
     m_faces = list(manifest.get("named_selections_faces", []) or [])
@@ -1297,9 +1327,45 @@ def _split_nose_body_in_solver(
         after_zones = _discover_solver_zones(sroot, manifest)
         new_zones = [z for z in after_zones if z not in solver_zones]
         if len(new_zones) == 1:
-            solver_session.tui.mesh.modify_zones.zone_name(new_zones[0], "rocket_nosecone")
+            split_other = new_zones[0]
+            nose_cand = split_other
+            body_cand = body_zone
+            try:
+                rdefs = sroot.solution.report_definitions
+                mean_x: dict[str, float] = {}
+                for zn in (body_zone, split_other):
+                    rname = f"ork2cfd_tmp_x_{abs(hash(zn)) % 100000}"
+                    if rname in (rdefs.surface.get_object_names() or []):
+                        rdefs.surface.delete([rname])
+                    sr = rdefs.surface.create(rname)
+                    sr.report_type = "surface-areaavg"
+                    sr.field = "x-coordinate"
+                    sr.surface_names = [zn]
+                    comp = rdefs.compute(report_defs=[rname])
+                    val = _extract_computed_scalar(comp, rname)
+                    if val is not None:
+                        mean_x[zn] = val
+                    try:
+                        rdefs.surface.delete([rname])
+                    except Exception:
+                        pass
+                if body_zone in mean_x and split_other in mean_x:
+                    if mean_x[body_zone] <= mean_x[split_other]:
+                        nose_cand, body_cand = body_zone, split_other
+                    else:
+                        nose_cand, body_cand = split_other, body_zone
+            except Exception as xexc:
+                print(f"[ork2cfd] Note checking split zone mean X ({xexc}); assuming new zone is nosecone")
+
+            target_nose_name = "rocket_nosecone" if "rocket_nosecone" not in solver_zones else "rocket_nosecone-flank"
+            if nose_cand != target_nose_name:
+                solver_session.tui.mesh.modify_zones.zone_name(nose_cand, target_nose_name)
+            if body_cand != body_zone and body_zone not in after_zones:
+                solver_session.tui.mesh.modify_zones.zone_name(body_cand, body_zone)
+            elif body_cand != "rocket_body" and "rocket_body" not in solver_zones and body_cand == split_other:
+                solver_session.tui.mesh.modify_zones.zone_name(body_cand, "rocket_body")
             updated = _discover_solver_zones(sroot, manifest)
-            print(f"[ork2cfd] Split 'rocket_nosecone' from '{body_zone}' -> {updated}")
+            print(f"[ork2cfd] Split '{target_nose_name}' from '{body_zone}' -> {updated}")
             return updated
         return after_zones
     except Exception as exc:
@@ -1307,12 +1373,21 @@ def _split_nose_body_in_solver(
         return solver_zones
 
 
-def _set_farfield_bc(sroot, solver_session, zname: str, mach_val: float, cos_a: float, sin_a: float) -> None:
+def _set_farfield_bc(
+    sroot,
+    solver_session,
+    zname: str,
+    mach_val: float,
+    cos_a: float,
+    sin_a: float,
+    use_compressible: bool = True,
+) -> None:
     """Configure pressure-far-field conditions via Fluent settings API with dict/TUI fallback."""
+    gauge_p = 0.0 if use_compressible else PRESSURE_PA
     try:
         bc_s = sroot.setup.boundary_conditions.pressure_far_field[zname]
         bc_s.momentum.coordinate_system = "Cartesian (X, Y, Z)"
-        bc_s.momentum.gauge_pressure.value = PRESSURE_PA
+        bc_s.momentum.gauge_pressure.value = gauge_p
         bc_s.momentum.mach_number.value = mach_val
         if len(bc_s.momentum.flow_direction) != 3:
             bc_s.momentum.flow_direction.resize(3)
@@ -1327,13 +1402,14 @@ def _set_farfield_bc(sroot, solver_session, zname: str, mach_val: float, cos_a: 
     except Exception as exc:
         print(f"[ork2cfd] Settings API pressure-far-field note for '{zname}' ({exc}); using TUI")
     solver_session.tui.define.boundary_conditions.pressure_far_field(
-        zname, "no", PRESSURE_PA, "no", mach_val, "no", TEMP_K,
+        zname, "no", gauge_p, "no", mach_val, "no", TEMP_K,
         "no", cos_a, "no", sin_a, "no", 0.0, "no", "no", "yes", "1", "5"
     )
 
 
 def _export_contour_pngs(
     sroot,
+    solver_session,
     mach_val: float,
     symmetry_zones: list[str],
     slice_created: bool,
@@ -1344,14 +1420,24 @@ def _export_contour_pngs(
     out_mach: str | None = None
     out_pres: str | None = None
 
+    def _create_xy_plane(name: str) -> None:
+        planes = sroot.results.surfaces.plane_surface
+        if name in (planes.get_object_names() or []):
+            return
+        try:
+            pl = planes.create(name)
+            pl.method = "xy-plane"
+            if hasattr(pl, "xy_plane") and hasattr(pl.xy_plane, "z"):
+                pl.xy_plane.z = 0.0
+            else:
+                pl.z = 0.0
+        except Exception:
+            solver_session.tui.surface.plane_surface(name, "xy-plane", 0.0)
+
     try:
         surf_name = symmetry_zones[0] if symmetry_zones else "ork2cfd_centerline_xy"
         if not symmetry_zones and not slice_created:
-            planes = sroot.results.surfaces.plane_surface
-            if surf_name not in planes.get_object_names():
-                pl = planes.create(surf_name)
-                pl.method = "xy-plane"
-                pl.z = 0.0
+            _create_xy_plane(surf_name)
             slice_created = True
 
         gfx = sroot.results.graphics
@@ -1382,12 +1468,8 @@ def _export_contour_pngs(
                         if sym_hit is not None:
                             resolved_surf = sym_hit
                     if resolved_surf not in allowed:
-                        planes = sroot.results.surfaces.plane_surface
                         fallback_plane = "ork2cfd_centerline_xy"
-                        if fallback_plane not in planes.get_object_names():
-                            pl = planes.create(fallback_plane)
-                            pl.method = "xy-plane"
-                            pl.z = 0.0
+                        _create_xy_plane(fallback_plane)
                         slice_created = True
                         resolved_surf = fallback_plane
                 c_obj.surfaces_list = [resolved_surf]
@@ -1476,28 +1558,170 @@ def _configure_cd_convergence(sroot, max_iters: int) -> None:
         print(f"[ork2cfd] Note: cd_total convergence condition skipped ({exc})")
 
 
+def _is_setting_active(obj) -> bool:
+    """Return False when a Fluent settings node explicitly reports inactive."""
+    try:
+        return bool(obj.is_active()) if hasattr(obj, "is_active") else True
+    except Exception:
+        return True
+
+
+def _set_discretization_order(
+    sroot,
+    _solver_session,
+    order: str,
+    include_turbulence: bool = False,
+) -> None:
+    """Switch convective discretization ('first-order-upwind' / 'second-order-upwind')."""
+    targets = (
+        {"flow", "mom", "density", "temperature", "energy", "k", "omega"}
+        if include_turbulence
+        else {"flow", "mom", "density", "temperature", "energy"}
+    )
+    try:
+        schemes = sroot.solution.methods.discretization_scheme
+        names = list(schemes.get_object_names() or [])
+        applied: list[str] = []
+        for key in names:
+            if key in targets:
+                node = schemes[key]
+                if _is_setting_active(node):
+                    allowed = (
+                        [str(v) for v in (node.allowed_values() or [])]
+                        if hasattr(node, "allowed_values")
+                        else []
+                    )
+                    if not allowed or order in allowed:
+                        schemes[key] = order
+                        applied.append(key)
+        if applied:
+            print(f"[ork2cfd] Discretization ({order}): {applied}")
+        else:
+            print(
+                f"[ork2cfd] Discretization ({order}) note: matching keys unavailable in {names}"
+            )
+    except Exception as exc:
+        print(f"[ork2cfd] Discretization '{order}' note: {exc}")
+
+
 def _set_courant_number(sroot, solver_session, active_solver: str, cfl: float) -> None:
-    """Safely configure solver Courant number via settings API or TUI."""
+    """Safely configure active solver CFL / pseudo-time step factor without inactive-var errors."""
     if active_solver == "density-based":
         try:
-            sroot.solution.controls.courant_number = float(cfl)
-            return
+            cn = sroot.solution.controls.courant_number
+            if _is_setting_active(cn):
+                sroot.solution.controls.courant_number = float(cfl)
+                return
         except Exception:
             pass
         try:
             solver_session.tui.solve.set.courant_number(float(cfl))
         except Exception as exc:
             print(f"[ork2cfd] Density-based CFL note: {exc}")
-    else:
-        try:
+        return
+
+    try:
+        tsm = sroot.solution.run_calculation.pseudo_time_settings.time_step_method
+        if _is_setting_active(tsm) and hasattr(tsm, "time_step_size_scale_factor"):
+            sf_node = tsm.time_step_size_scale_factor
+            if _is_setting_active(sf_node):
+                tsm.time_step_size_scale_factor = float(cfl)
+                print(f"[ork2cfd] Pseudo-time time_step_size_scale_factor = {float(cfl):.2f}")
+                return
+    except Exception as exc:
+        print(f"[ork2cfd] Pseudo-time settings scale factor note: {exc}")
+
+    try:
+        ptm = sroot.solution.controls.pseudo_time_method
+        if _is_setting_active(ptm):
+            for attr in ("time_step_factor", "time_step_scale_factor"):
+                if hasattr(ptm, attr) and _is_setting_active(getattr(ptm, attr)):
+                    setattr(ptm, attr, float(cfl))
+                    print(f"[ork2cfd] Pseudo-time {attr} = {float(cfl):.2f}")
+                    return
+    except Exception:
+        pass
+    try:
+        cn = sroot.solution.controls.courant_number
+        if _is_setting_active(cn):
             sroot.solution.controls.courant_number = float(cfl)
-            return
-        except Exception:
-            pass
+    except Exception:
+        pass
+
+
+def _enable_high_speed_numerics(
+    sroot,
+    solver_session,
+    is_supersonic: bool,
+) -> tuple[bool, bool, bool]:
+    """Safely configure High-Speed Numerics & HOTR when active on the solver."""
+    hsn_done = False
+    robust_done = False
+    hotr_done = False
+    try:
+        hsn = sroot.solution.methods.high_speed_numerics
+        for attr in ("enable", "enabled"):
+            if hasattr(hsn, attr) and _is_setting_active(getattr(hsn, attr)):
+                setattr(hsn, attr, is_supersonic)
+                hsn_done = True
+                break
+        if is_supersonic and hasattr(hsn, "robust_fluxes") and _is_setting_active(hsn.robust_fluxes):
+            hsn.robust_fluxes = True
+            robust_done = True
+    except Exception as exc:
+        if is_supersonic:
+            print(f"[ork2cfd] High-Speed Numerics Settings note: {exc}")
+    if is_supersonic and not hsn_done:
         try:
-            sroot.solution.controls.pseudo_time_method.time_step_factor = float(cfl)
+            solver_session.tui.solve.set.high_speed_numerics.enable("yes")
+            hsn_done = True
+        except Exception as exc:
+            print(f"[ork2cfd] High-Speed Numerics TUI note: {exc}")
+    if is_supersonic:
+        try:
+            hotr = sroot.solution.methods.high_order_term_relaxation
+            for attr in ("enable", "enabled"):
+                if hasattr(hotr, attr) and _is_setting_active(getattr(hotr, attr)):
+                    setattr(hotr, attr, True)
+                    hotr_done = True
+                    break
+        except Exception as exc:
+            print(f"[ork2cfd] High-Order Term Relaxation note: {exc}")
+    return hsn_done, robust_done, hotr_done
+
+
+def _set_ausm_flux(sroot, solver_session) -> bool:
+    """Select AUSM convective flux splitting for density-based supersonic runs."""
+    parents = []
+    try:
+        parents.append((sroot.solution.methods.p_v_coupling, "flux_type"))
+    except Exception:
+        pass
+    parents.append((sroot.solution.methods, "flux_type"))
+    for parent, attr in parents:
+        try:
+            node = getattr(parent, attr)
+            if not _is_setting_active(node):
+                continue
+            allowed = (
+                [str(v) for v in (node.allowed_values() or [])]
+                if hasattr(node, "allowed_values")
+                else []
+            )
+            target = next((v for v in allowed if v.lower() == "ausm"), "AUSM")
+            if hasattr(node, "set_state"):
+                node.set_state(target)
+            else:
+                setattr(parent, attr, target)
+            return True
         except Exception:
             pass
+    try:
+        solver_session.tui.solve.set.flux_type("ausm")
+        return True
+    except Exception as exc:
+        print(f"[ork2cfd] AUSM flux note: {exc}")
+    return False
 
 
 def _configure_solver_numerics(
@@ -1506,39 +1730,45 @@ def _configure_solver_numerics(
     active_solver: str,
     mach_val: float,
     use_compressible: bool,
-) -> int:
-    """Apply compressible/supersonic stabilization and return low-CFL warmup iterations."""
+) -> tuple[int, float]:
+    """Apply compressible/supersonic stabilization and return (warmup_iters, target_step)."""
+    is_supersonic = bool(use_compressible and mach_val >= 1.0)
     if active_solver == "density-based":
-        flux_set = False
-        try:
-            sroot.solution.methods.flux_type = "AUSM"
-            flux_set = True
-        except Exception:
-            pass
-        if not flux_set:
-            try:
-                solver_session.tui.solve.set.flux_type("ausm")
-                flux_set = True
-            except Exception as exc:
-                print(f"[ork2cfd] AUSM flux note: {exc}")
+        flux_set = _set_ausm_flux(sroot, solver_session)
+        hsn_done, robust_done, hotr_done = _enable_high_speed_numerics(
+            sroot, solver_session, is_supersonic=is_supersonic
+        )
+        _set_discretization_order(
+            sroot, solver_session, "first-order-upwind", include_turbulence=True
+        )
         _set_courant_number(sroot, solver_session, active_solver, 0.5)
         warmup = min(40, max(15, ITERATIONS // 6))
+        target_cfl = min(2.0, COURANT_NUMBER)
         print(
             f"[ork2cfd] Density-based supersonic stabilization: "
-            f"flux={'AUSM' if flux_set else 'default'}, initial CFL=0.5, warmup={warmup} iters"
+            f"flux={'AUSM' if flux_set else 'default'}, HSN={hsn_done}, "
+            f"robust_fluxes={robust_done}, HOTR={hotr_done}, "
+            f"initial CFL=0.5 -> {target_cfl:.2f}, warmup={warmup} iters"
         )
-        return warmup
+        return warmup, target_cfl
 
-    if use_compressible and mach_val >= 1.0:
-        try:
-            sroot.solution.methods.high_speed_numerics.enabled = True
-            print("[ork2cfd] Enabled compressible High-Speed Numerics (pressure-based coupled).")
-        except Exception:
-            pass
-        _set_courant_number(sroot, solver_session, active_solver, min(5.0, COURANT_NUMBER))
-        return min(30, max(10, ITERATIONS // 8))
+    hsn_done, robust_done, hotr_done = _enable_high_speed_numerics(
+        sroot, solver_session, is_supersonic=is_supersonic
+    )
+    if is_supersonic:
+        if hsn_done:
+            print(
+                f"[ork2cfd] Enabled compressible High-Speed Numerics "
+                f"(robust_fluxes={robust_done}, HOTR={hotr_done})."
+            )
+        warmup = min(40, max(15, ITERATIONS // 6))
+        _set_discretization_order(
+            sroot, solver_session, "first-order-upwind", include_turbulence=True
+        )
+        _set_courant_number(sroot, solver_session, active_solver, 0.2)
+        return warmup, 0.5
 
-    return 0
+    return 0, 1.0
 
 
 def _initialize_flow(
@@ -1572,6 +1802,7 @@ def _configure_and_solve(
     mesh_cells: int | None = None,
     min_orth_quality: float | None = None,
     mesh_scale: float = 1.0,
+    merged_nose_body: bool = False,
 ) -> dict[str, object]:
     """Apply regime physics, boundary conditions, Mach sweep solve, and CSV/JSON output."""
     sroot = getattr(solver_session, "settings", solver_session)
@@ -1604,7 +1835,8 @@ def _configure_and_solve(
                 "air", "air", "yes", "ideal-gas", "no", "no", "yes", "sutherland",
                 "three-coefficient-method", "1.716e-05", "273.15", "110.4", "no", "no", "no"
             )
-        solver_session.tui.define.operating_conditions.operating_pressure(0.0)
+        # Set operating_pressure = p_inf so p_abs = p_inf + p_g and open wall zones integrate gauge pressure
+        solver_session.tui.define.operating_conditions.operating_pressure(PRESSURE_PA)
     else:
         sroot.setup.materials.fluid["air"].density.value = DENSITY_KG_M3
         sroot.setup.materials.fluid["air"].viscosity.value = VISCOSITY_PA_S
@@ -1618,9 +1850,15 @@ def _configure_and_solve(
     solver_session.tui.report.reference_values.density(DENSITY_KG_M3)
     solver_session.tui.report.reference_values.viscosity(VISCOSITY_PA_S)
     solver_session.tui.report.reference_values.temperature(TEMP_K)
+    try:
+        solver_session.tui.report.reference_values.pressure(0.0)
+    except Exception:
+        pass
 
     solver_zones = _discover_solver_zones(sroot, manifest)
-    solver_zones = _split_nose_body_in_solver(sroot, solver_session, manifest, solver_zones)
+    solver_zones = _split_nose_body_in_solver(
+        sroot, solver_session, manifest, solver_zones, merged_nose_body=merged_nose_body
+    )
     print(f"[ork2cfd] Active solver boundary zones: {solver_zones}")
 
     farfield_bc = "pressure-far-field" if use_compressible else "{{ solver_rec.farfield_bc_type }}"
@@ -1647,6 +1885,11 @@ def _configure_and_solve(
     if outlet_bc == "pressure-outlet":
         for zname in outlet_zones:
             solver_session.tui.define.boundary_conditions.zone_type(zname, "pressure-outlet")
+            try:
+                bc_out = sroot.setup.boundary_conditions.pressure_outlet[zname]
+                bc_out.momentum.gauge_pressure.value = 0.0
+            except Exception:
+                pass
     for zname in symmetry_zones:
         solver_session.tui.define.boundary_conditions.zone_type(zname, "symmetry")
 
@@ -1663,6 +1906,23 @@ def _configure_and_solve(
         for zname in fallback_rocket:
             rocket_groups[zname] = [zname]
     all_rocket_zones = sorted({z for zs in rocket_groups.values() for z in zs})
+
+    if all_rocket_zones and ROUGHNESS_KS_M > 0.0:
+        rough_applied = 0
+        for zname in all_rocket_zones:
+            try:
+                bc_w = sroot.setup.boundary_conditions.wall[zname]
+                if hasattr(bc_w.momentum, "roughness_height"):
+                    rh = bc_w.momentum.roughness_height
+                    if hasattr(rh, "value"):
+                        rh.value = ROUGHNESS_KS_M
+                    else:
+                        bc_w.momentum.roughness_height = ROUGHNESS_KS_M
+                    rough_applied += 1
+            except Exception:
+                pass
+        if rough_applied:
+            print(f"[ork2cfd] Applied wall roughness ks={ROUGHNESS_KS_M:.2e} m to {rough_applied} zone(s).")
 
     report_names: list[str] = []
     if all_rocket_zones:
@@ -1711,22 +1971,38 @@ def _configure_and_solve(
         solver_session.tui.report.reference_values.velocity(vel)
 
         for zname in pff_zones:
-            _set_farfield_bc(sroot, solver_session, zname, mach_val, cos_a, sin_a)
-        for zname in vinlet_zones:
-            solver_session.tui.define.boundary_conditions.velocity_inlet(
-                zname, "no", "no", "yes", "yes", "no", vel, "no", 0,
-                "no", cos_a, "no", sin_a, "no", 0.0, "no", "no", "yes", "5", "10"
+            _set_farfield_bc(
+                sroot, solver_session, zname, mach_val, cos_a, sin_a,
+                use_compressible=use_compressible,
             )
+        for zname in vinlet_zones:
+            try:
+                bc_v = sroot.setup.boundary_conditions.velocity_inlet[zname]
+                bc_v.momentum.velocity_spec = "Components"
+                bc_v.momentum.velocity[0].value = vel * cos_a
+                bc_v.momentum.velocity[1].value = vel * sin_a
+                bc_v.momentum.velocity[2].value = 0.0
+                bc_v.turbulence.turbulence_specification = "Intensity and Viscosity Ratio"
+                bc_v.turbulence.turbulent_intensity = 0.01
+                bc_v.turbulence.turbulent_viscosity_ratio = 5.0
+            except Exception:
+                solver_session.tui.define.boundary_conditions.velocity_inlet(
+                    zname, "no", "no", "yes", "yes", "no", vel, "no", 0,
+                    "no", cos_a, "no", sin_a, "no", 0.0, "no", "no", "yes", "1", "5"
+                )
 
         if idx == 0 or (mach_val < 1.0) != (mach_list[idx - 1] < 1.0):
             _initialize_flow(sroot, solver_session, pff_zones, mach_val, use_compressible)
-        warmup_iters = _configure_solver_numerics(
+        warmup_iters, target_cfl = _configure_solver_numerics(
             sroot, solver_session, active_solver, mach_val, use_compressible
         )
         if warmup_iters > 0 and ITERATIONS > warmup_iters:
             _clear_cd_convergence(sroot)
             solver_session.tui.solve.iterate(warmup_iters)
-            _set_courant_number(sroot, solver_session, active_solver, COURANT_NUMBER)
+            _set_discretization_order(
+                sroot, solver_session, "second-order-upwind", include_turbulence=False
+            )
+            _set_courant_number(sroot, solver_session, active_solver, target_cfl)
             if "cd_total" in report_names:
                 _configure_cd_convergence(sroot, ITERATIONS)
             solver_session.tui.solve.iterate(ITERATIONS - warmup_iters)
@@ -1799,7 +2075,7 @@ def _configure_and_solve(
         rocketpy_rows.append([mach_val, f"{tot_cd:.6f}"])
 
         mach_png, pres_png, slice_created = _export_contour_pngs(
-            sroot, mach_val, symmetry_zones, slice_created
+            sroot, solver_session, mach_val, symmetry_zones, slice_created
         )
         is_diverged = (
             (not math.isfinite(tot_cd))
@@ -1866,8 +2142,12 @@ def _run_standalone_mesh_convergence(
         print(f"[ork2cfd] Mesh Convergence Level {idx}/{len(scales)} (mesh_scale={scale:.4f})...")
         summary = run_cfd(show_gui=show_gui, mach_list=mach_list, mesh_scale=scale)
         runs = summary.get("runs") or []
-        curr_cd = float(runs[0]["total_cd"]) if runs else None
+        run0 = runs[0] if runs else None
+        curr_cd = float(run0["total_cd"]) if run0 else None
         cells = summary.get("mesh_cells")
+        if run0 and run0.get("diverged"):
+            print(f"[ork2cfd] Level {idx} diverged (Cd={curr_cd}); stopping mesh convergence.")
+            break
         if prev_cd is not None and curr_cd is not None:
             rel_chg = abs(curr_cd - prev_cd) / max(abs(curr_cd), 1e-9)
             print(f"[ork2cfd] Level {idx}: cells={cells}, Cd={curr_cd:.6f}, ΔCd={rel_chg * 100.0:.3f}%")
@@ -1900,7 +2180,8 @@ if IN_FLUENT_PY:
     finally:
         if _run_failed:
             sys.exit(1)
-        exit()
+        if os.environ.get("ORK2CFD_KEEP_GUI") != "1":
+            exit()
 elif __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run ork2cfd Fluent CFD workflow")
     parser.add_argument("--mach", nargs="+", type=float, default=None, help="Mach number list")

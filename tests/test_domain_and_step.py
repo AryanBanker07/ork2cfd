@@ -502,3 +502,187 @@ def test_box_symmetry_half_classifies_outer_walls_as_farfield(
     for sf in sym_faces:
         # Symmetry cut plane must sit at z = 0, not at y = +/-r_far or z = +r_far
         assert abs(sf.centroid_m[2]) < 1e-3
+
+
+def test_wave2_bullet_analytic_stepped_body_box_sector_and_2d(tmp_path: Path) -> None:
+    """Verify analytic BULLET sector edges, stepped tubes, BOX sector corners, and 2D."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GeomAbs import GeomAbs_BSplineCurve, GeomAbs_Circle, GeomAbs_Ellipse
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    from ork2cfd.geometry import build_cfd_domain
+    from ork2cfd.models import BodyComponent, FinCrossSection, FinSet, RocketModel, Stage
+
+    stepped_rkt = RocketModel(
+        name="Stepped",
+        stages=(
+            Stage(
+                name="S1",
+                components=(
+                    BodyComponent(
+                        "Nose",
+                        "conical",
+                        0.30,
+                        0.0,
+                        0.04,
+                        "conical",
+                        0.0,
+                        axial_start=0.0,
+                        axial_end=0.30,
+                    ),
+                    BodyComponent(
+                        "Upper",
+                        "bodytube",
+                        0.40,
+                        0.04,
+                        0.04,
+                        axial_start=0.30,
+                        axial_end=0.70,
+                    ),
+                    BodyComponent(
+                        "Lower",
+                        "bodytube",
+                        0.60,
+                        0.06,
+                        0.06,
+                        axial_start=0.70,
+                        axial_end=1.30,
+                        fins=(
+                            FinSet(
+                                "Fins",
+                                "trapezoid",
+                                4,
+                                0.16,
+                                0.08,
+                                0.08,
+                                0.04,
+                                0.004,
+                                FinCrossSection.SQUARE,
+                                global_root_le_x=1.10,
+                                global_root_te_x=1.26,
+                            ),
+                        ),
+                    ),
+                ),
+                axial_start=0.0,
+                axial_end=1.30,
+            ),
+        ),
+    )
+    rec = recommend_solver(stepped_rkt, FlightCondition(mach=0.80, altitude_m=500.0))
+    cad = CadConfig(tip_blunt_radius_m=0.002)
+
+    # 1. BULLET + SYMMETRY_SECTOR uses exact analytic ellipse/circle farfield edges
+    dom_bul = build_cfd_domain(
+        stepped_rkt,
+        cad,
+        DomainConfig(mode=DomainMode.SYMMETRY_SECTOR, shape=EnclosureShape.BULLET),
+        rec,
+    )
+    assert dom_bul.report.is_watertight
+    ff_curve_types = set()
+    for entry in dom_bul.face_zones:
+        if entry.zone_name == "farfield":
+            ex = TopExp_Explorer(entry.face, TopAbs_EDGE)
+            while ex.More():
+                ct = BRepAdaptor_Curve(TopoDS.Edge_s(ex.Current())).GetType()
+                ff_curve_types.add(ct)
+                ex.Next()
+    assert GeomAbs_BSplineCurve not in ff_curve_types
+    assert bool(ff_curve_types & {GeomAbs_Ellipse, GeomAbs_Circle})
+
+    # 2. Stepped lower body tube is classified as rocket_body (not rocket_fins)
+    body_area = sum(e.area_m2 for e in dom_bul.face_zones if e.zone_name == "rocket_body")
+    assert body_area > 0.05
+
+    # 3. BOX + SYMMETRY_SECTOR keeps planar farfield walls (no clipped cylinder corners)
+    dom_box = build_cfd_domain(
+        stepped_rkt,
+        cad,
+        DomainConfig(
+            mode=DomainMode.SYMMETRY_SECTOR,
+            shape=EnclosureShape.BOX,
+            boi=BoiConfig(enabled=False),
+        ),
+        rec,
+    )
+    assert dom_box.report.is_watertight
+    assert dom_box.report.named_selections.get("farfield", 0) <= 2
+
+    # 4. 2D axisymmetric domain has real centroid & single watertight face
+    dom_2d = build_cfd_domain(
+        stepped_rkt,
+        cad,
+        DomainConfig(mode=DomainMode.AXISYMMETRIC_2D),
+        rec,
+    )
+    assert dom_2d.report.is_watertight
+    assert len(dom_2d.face_zones) == 1
+    assert dom_2d.face_zones[0].centroid_m[0] > 1.0
+
+
+def test_banana29_main_rocket_cad_watertight() -> None:
+    """Verify BANANA_29_11_26 .ork builds cleanly for sustainer (stage_1) and 2-stage stack."""
+    from tests.conftest import MAIN_TEST_ORK
+
+    if not MAIN_TEST_ORK.exists():
+        pytest.skip(f"Primary test .ork not found: {MAIN_TEST_ORK}")
+
+    full_rkt = parse_ork_file(MAIN_TEST_ORK)
+    assert full_rkt.name == "banana_29_11_26"
+    cad = CadConfig(step_schema="AP214")
+    dom_cfg = DomainConfig(
+        mode=DomainMode.SYMMETRY_SECTOR,
+        shape=EnclosureShape.CYLINDER,
+        boi=BoiConfig(enabled=True),
+    )
+
+    for stage_sel in ("stage_1", "all"):
+        sub = full_rkt.select_stages(stage_sel)
+        rec = recommend_solver(sub, FlightCondition(mach=0.80, altitude_m=500.0))
+        out = build_cfd_domain(sub, cad, dom_cfg, rec)
+        assert out.report.is_valid
+        assert out.report.is_watertight
+        assert out.report.free_edge_count == 0
+        assert out.report.named_selections.get("rocket_fins", 0) >= 1
+
+
+def test_rail_buttons_and_launch_lugs_properties_and_domain(tmp_path: Path) -> None:
+    """Verify RocketModel.all_rail_buttons / all_launch_lugs work with enabled CAD flags."""
+    from ork2cfd.geometry import verify_cad_model
+    from tests.conftest import MAIN_TEST_ORK, make_synthetic_ork_xml
+
+    # 1. Rocket with both rail buttons and launch lugs
+    xml = make_synthetic_ork_xml(name="AppendageRkt", include_rail_button=True)
+    # Inject a launchlug alongside railbutton on the body tube
+    xml = xml.replace(
+        "</railbutton>",
+        "</railbutton>\n"
+        "              <launchlug><name>LL</name><radius>0.008</radius>"
+        "<length>0.05</length><position type='middle'>0.05</position></launchlug>",
+    )
+    app_ork = tmp_path / "appendage.ork"
+    app_ork.write_text(xml, encoding="utf-8")
+    rkt = parse_ork_file(app_ork)
+    assert len(rkt.all_rail_buttons) == 1
+    assert len(rkt.all_launch_lugs) == 1
+
+    rec = recommend_solver(rkt, FlightCondition(mach=0.80, altitude_m=500.0))
+    cad = CadConfig(include_rail_buttons=True, include_launch_lugs=True)
+    dom_cfg = DomainConfig(mode=DomainMode.SYMMETRY_HALF, shape=EnclosureShape.CYLINDER)
+    out = build_cfd_domain(rkt, cad, dom_cfg, rec)
+    assert out.report.is_watertight
+    zones = tessellate_domain_zones(out)
+    ver = verify_cad_model(out, zones, rkt, cad, dom_cfg)
+    assert ver.overall_status != "FAIL"
+
+    # 2. BANANA_29_11_26 .ork stage_1 has 1 rail button and 0 launch lugs
+    if MAIN_TEST_ORK.exists():
+        b_s1 = parse_ork_file(MAIN_TEST_ORK).select_stages("stage_1")
+        assert len(b_s1.all_rail_buttons) == 1
+        assert b_s1.all_launch_lugs == ()
+        rec_b = recommend_solver(b_s1, FlightCondition(mach=0.8))
+        out_b = build_cfd_domain(b_s1, cad, dom_cfg, rec_b)
+        assert out_b.report.is_watertight

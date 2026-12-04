@@ -19,7 +19,9 @@ ACTIVE_CONTINUOUS_PARAMS: tuple[str, ...] = (
     "tip_chord",
     "span",
     "sweep_angle_deg",
+    "thickness",
 )
+FLUTTER_EPSILON_MODES: tuple[str, ...] = ("swept_centroid", "symmetric")
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,7 @@ class FinDesignBounds:
     tip_chord: tuple[float, float]
     span: tuple[float, float]
     sweep_angle_deg: tuple[float, float]
+    thickness: tuple[float, float] = (0.0015, 0.010)
 
     def get_range(self, name: str) -> tuple[float, float]:
         """Return (low, high) tuple for an active parameter name."""
@@ -44,6 +47,7 @@ class FinDesignBounds:
             "tip_chord": list(self.tip_chord),
             "span": list(self.span),
             "sweep_angle_deg": list(self.sweep_angle_deg),
+            "thickness": list(self.thickness),
         }
 
 
@@ -82,7 +86,7 @@ class FinCandidate:
         active_params: tuple[str, ...],
         values: list[float] | tuple[float, ...],
     ) -> FinCandidate:
-        """Return a new FinCandidate updating only active_params while locking thickness."""
+        """Return a new FinCandidate updating only active_params (preserving inactive fields)."""
         updates = {
             name: float(val)
             for name, val in zip(active_params, values, strict=True)
@@ -127,10 +131,12 @@ class StabilityReport:
     feasible: bool
     violations: tuple[str, ...] = ()
     flutter_fos: float | None = None
+    flutter_epsilon: float | None = None
+    flutter_y_pa: float | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Serialize report."""
-        return {
+        out: dict[str, object] = {
             "x_cp_m": round(self.x_cp_m, 5),
             "x_cg_m": round(self.x_cg_m, 5),
             "cg_source": self.cg_source,
@@ -141,11 +147,18 @@ class StabilityReport:
             "feasible": self.feasible,
             "violations": list(self.violations),
         }
+        if self.flutter_epsilon is not None:
+            out["flutter_epsilon"] = round(self.flutter_epsilon, 4)
+        if self.flutter_y_pa is not None:
+            out["flutter_y_pa"] = round(self.flutter_y_pa, 1)
+        return out
 
     @classmethod
     def from_dict(cls, payload: dict[str, object]) -> StabilityReport:
         """Deserialize StabilityReport."""
         fos_raw = payload.get("flutter_fos")
+        eps_raw = payload.get("flutter_epsilon")
+        y_raw = payload.get("flutter_y_pa")
         return cls(
             x_cp_m=float(payload["x_cp_m"]),
             x_cg_m=float(payload["x_cg_m"]),
@@ -156,6 +169,8 @@ class StabilityReport:
             feasible=bool(payload["feasible"]),
             violations=tuple(str(v) for v in (payload.get("violations") or ())),
             flutter_fos=float(fos_raw) if fos_raw is not None else None,
+            flutter_epsilon=float(eps_raw) if eps_raw is not None else None,
+            flutter_y_pa=float(y_raw) if y_raw is not None else None,
         )
 
 
@@ -283,6 +298,57 @@ class LockedMeshCharacteristics:
 
 
 @dataclass(frozen=True)
+class AnalyticPreoptSummary:
+    """Summary of fast pre-CFD analytical / OpenRocket optimization."""
+
+    engine: str
+    evaluations: int
+    feasible_count: int
+    best_cd: float
+    baseline_cd: float
+    elapsed_sec: float
+    best_candidate: FinCandidate
+    openrocket_jar: str | None = None
+    fallback_reason: str | None = None
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize analytical pre-optimization summary."""
+        return {
+            "engine": str(self.engine),
+            "evaluations": int(self.evaluations),
+            "feasible_count": int(self.feasible_count),
+            "best_cd": round(float(self.best_cd), 6),
+            "baseline_cd": round(float(self.baseline_cd), 6),
+            "elapsed_sec": round(float(self.elapsed_sec), 3),
+            "best_candidate": self.best_candidate.to_dict(),
+            "openrocket_jar": self.openrocket_jar,
+            "fallback_reason": self.fallback_reason,
+            "notes": self.notes,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, object]) -> AnalyticPreoptSummary:
+        """Deserialize AnalyticPreoptSummary dictionary."""
+        jar_raw = payload.get("openrocket_jar")
+        fb_raw = payload.get("fallback_reason")
+        return cls(
+            engine=str(payload["engine"]),
+            evaluations=int(payload["evaluations"]),
+            feasible_count=int(payload.get("feasible_count", 0)),
+            best_cd=float(payload["best_cd"]),
+            baseline_cd=float(payload["baseline_cd"]),
+            elapsed_sec=float(payload.get("elapsed_sec", 0.0)),
+            best_candidate=FinCandidate.from_dict(
+                dict(payload["best_candidate"])  # type: ignore[arg-type]
+            ),
+            openrocket_jar=str(jar_raw) if jar_raw is not None else None,
+            fallback_reason=str(fb_raw) if fb_raw is not None else None,
+            notes=str(payload.get("notes", "")),
+        )
+
+
+@dataclass(frozen=True)
 class FinOptimizationConfig:
     """Configuration for surrogate-based fin optimization under a strict simulation budget."""
 
@@ -298,12 +364,29 @@ class FinOptimizationConfig:
     cg_x_m: float | None = None
     fin_shear_modulus_pa: float = 15.0e9
     min_flutter_sf: float = 2.0
+    flutter_epsilon_mode: str = "swept_centroid"
+    max_taper_ratio: float = 1.0
+    max_aft_overhang_m: float | None = None
+    verify_cross_sections: tuple[FinCrossSection, ...] = ()
+    min_root_chord_m: float | None = None
+    max_root_chord_m: float | None = None
+    min_tip_chord_m: float | None = None
+    max_tip_chord_m: float | None = None
+    min_span_m: float | None = None
+    max_span_m: float | None = None
+    min_sweep_angle_deg: float | None = None
+    max_sweep_angle_deg: float | None = None
+    min_thickness_m: float | None = None
+    max_thickness_m: float | None = None
+    use_analytic_preopt: bool = True
+    use_openrocket_sim: bool = True
+    analytic_only_then_cfd: bool = False
     domain_mode: str = "auto"
-    enclosure_shape: EnclosureShape = EnclosureShape.CYLINDER
+    enclosure_shape: EnclosureShape = EnclosureShape.BULLET
     mesh_preset: MeshPreset = MeshPreset.COARSE
     target_yplus: float = 30.0
     verify_final: bool = True
-    verify_yplus: float = 1.0
+    verify_yplus: float = 30.0
     verify_preset: MeshPreset = MeshPreset.STANDARD
     blunt_radius_m: float = 0.0004
     cores: int = field(default_factory=default_fluent_cores)
@@ -341,3 +424,5 @@ class FinOptimizationResult:
     cd_plot_path: Path | None = None
     cfd_images_dir: Path | None = None
     locked_mesh: LockedMeshCharacteristics | None = None
+    analytic_preopt: AnalyticPreoptSummary | None = None
+    coupled_full_stack_sm_cal: float | None = None

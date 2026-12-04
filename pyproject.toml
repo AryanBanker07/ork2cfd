@@ -17,6 +17,7 @@ dependencies = [
     "matplotlib>=3.7.0",
     "click>=8.1.0",
     "rich>=13.0.0",
+    "h5py>=3.8.0",
 ]
 
 [project.optional-dependencies]

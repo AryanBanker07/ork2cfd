@@ -60,12 +60,20 @@ def build_fin_set_solids_mm(
 
 
 def _root_radii_mm(fin: FinSet, rocket: RocketModel, embed_mm: float) -> tuple[float, float, float]:
-    """Compute root radii and embedded base radius (mm) along the fin root."""
+    """Compute root radii and sagitta-compensated embedded base radius (mm) along the fin root."""
     r_le = rocket.radius_at_x(fin.global_root_le_x) * SCALE_M_TO_MM
     r_te = rocket.radius_at_x(fin.global_root_te_x) * SCALE_M_TO_MM
     r_mid = rocket.radius_at_x(0.5 * (fin.global_root_le_x + fin.global_root_te_x)) * SCALE_M_TO_MM
     r_min = min(r_le, r_te, r_mid)
     y_embed = max(1.0, r_min - embed_mm)
+    if abs(fin.cant_deg) > 1e-4:
+        thickness_mm = max(0.5, (fin.thickness if fin.thickness > 0.0 else 0.003) * SCALE_M_TO_MM)
+        z_max = (
+            0.5 * fin.root_chord * SCALE_M_TO_MM * abs(math.sin(math.radians(fin.cant_deg)))
+            + 0.5 * thickness_mm
+        )
+        y_sagitta = math.sqrt(max(0.0, r_min * r_min - z_max * z_max)) - embed_mm
+        y_embed = max(1.0, min(y_embed, y_sagitta))
     return y_embed, max(r_le, r_te, r_mid), r_mid
 
 
@@ -126,7 +134,7 @@ def _build_planar_fin_mm(
         for i in range(n_arc + 1):
             theta = math.pi * (1.0 - i / n_arc)
             px = x_mid + half_c * math.cos(theta)
-            py = r_root_max + span_mm * math.sin(theta)
+            py = r_mid + span_mm * math.sin(theta)
             poly.Add(gp_Pnt(px, py, -0.5 * thickness_mm))
         poly.Add(gp_Pnt(x_te_root, y_embed, -0.5 * thickness_mm))
         poly.Close()

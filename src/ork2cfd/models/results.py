@@ -225,4 +225,6 @@ class PackageResult:
     verification_json_path: Path | None = None
     verification_md_path: Path | None = None
     cfd_result: CfdSolveResult | None = None
+    run_log_path: Path | None = None
+    work_file_path: Path | None = None
     warnings: tuple[str, ...] = field(default_factory=tuple)

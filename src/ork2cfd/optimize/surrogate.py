@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Callable
 
 import numpy as np
@@ -15,6 +16,7 @@ from ..exceptions import Ork2CfdError
 from ..models.rocket import FinCrossSection, FinSet, RocketModel
 from ..physics.boundary_layer import compute_boundary_layer
 from .models import (
+    AnalyticPreoptSummary,
     FinCandidate,
     FinDesignBounds,
     FinOptimizationConfig,
@@ -236,7 +238,7 @@ def sample_feasible_lhs(
         return []
     dim = len(active_params)
     sampler = LatinHypercube(d=dim, seed=seed)
-    pool_unit = sampler.random(n=3500)
+    pool_unit = sampler.random(n=5000)
 
     feasible_pairs: list[tuple[np.ndarray, FinCandidate]] = []
     for u in pool_unit:
@@ -286,6 +288,8 @@ def propose_next_bo_candidate(
     y_best: float,
     seed: int = 42,
     exploit_only: bool = False,
+    min_static_margin_cal: float = 2.0,
+    min_flutter_sf: float = 2.0,
 ) -> FinCandidate:
     """Find the constrained global maximum of Expected Improvement (or minimum GP mean)."""
     dim = len(active_params)
@@ -344,7 +348,13 @@ def propose_next_bo_candidate(
             cand = template_candidate.with_vector(active_params, vals)
             stab = feasibility_fn(cand)
             if not stab.feasible:
-                return 1e5 + max(0.0, 2.0 - stab.static_margin_cal) * 100.0
+                sm_pen = max(0.0, min_static_margin_cal - stab.static_margin_cal) * 100.0
+                flut_pen = (
+                    max(0.0, min_flutter_sf - stab.flutter_fos) * 100.0
+                    if stab.flutter_fos is not None and min_flutter_sf > 0.0
+                    else 0.0
+                )
+                return 1e5 + sm_pen + flut_pen
             if exploit_only:
                 mu_loc, _ = gp.predict(u_clamped[None, :], already_normalized=True)
                 return float(mu_loc[0])
@@ -435,3 +445,189 @@ def estimate_analytic_drag(
         cd_fins_total += cd_f
 
     return cd_body + cd_fins_total, cd_fins_total
+
+
+def search_constrained_optimum(
+    bounds: FinDesignBounds,
+    active_params: tuple[str, ...],
+    cross_sections: list[FinCrossSection],
+    baseline_candidate: FinCandidate,
+    feasibility_fn: Callable[[FinCandidate], StabilityReport],
+    drag_fn: Callable[[FinCandidate], float],
+    *,
+    seed: int = 42,
+    n_lhs_pool: int = 700,
+    max_lhs_eval: int = 160,
+    n_restarts: int = 4,
+    maxiter: int = 60,
+) -> tuple[FinCandidate, float, int, bool]:
+    """
+    Fast global + multi-start Nelder-Mead constrained optimum search over active params.
+
+    Returns `(best_candidate, best_cd, feasible_count, found_feasible)`.
+    """
+    dim = len(active_params)
+    best_cand: FinCandidate | None = None
+    best_cd = math.inf
+    feasible_count = 0
+
+    for cs_idx, cs in enumerate(cross_sections):
+        template = FinCandidate(
+            cross_section=cs,
+            root_chord=baseline_candidate.root_chord,
+            tip_chord=baseline_candidate.tip_chord,
+            span=baseline_candidate.span,
+            sweep_angle_deg=baseline_candidate.sweep_angle_deg,
+            thickness=baseline_candidate.thickness,
+        )
+        if not active_params:
+            rep = feasibility_fn(template)
+            cd_val = drag_fn(template)
+            if rep.feasible:
+                feasible_count += 1
+                if cd_val < best_cd:
+                    best_cd = cd_val
+                    best_cand = template
+            continue
+
+        unit_pool = LatinHypercube(d=dim, seed=seed + 101 + cs_idx).random(n=n_lhs_pool)
+        lhs_cands: list[FinCandidate] = []
+        for u in unit_pool:
+            cand = template.with_vector(active_params, denormalize_vector(u, bounds, active_params))
+            if feasibility_fn(cand).feasible:
+                lhs_cands.append(cand)
+                if len(lhs_cands) >= max_lhs_eval:
+                    break
+
+        scored: list[tuple[float, FinCandidate]] = []
+        if feasibility_fn(template).feasible:
+            cd_tpl = drag_fn(template)
+            feasible_count += 1
+            scored.append((cd_tpl, template))
+            if cd_tpl < best_cd:
+                best_cd = cd_tpl
+                best_cand = template
+
+        for cand in lhs_cands:
+            cd_val = drag_fn(cand)
+            feasible_count += 1
+            scored.append((cd_val, cand))
+            if cd_val < best_cd:
+                best_cd = cd_val
+                best_cand = cand
+
+        if not scored:
+            continue
+
+        scored.sort(key=lambda item: item[0])
+        starts = [c for _cd, c in scored[:n_restarts]]
+        start_units = normalize_vectors(
+            [c.to_vector(active_params) for c in starts],
+            bounds,
+            active_params,
+        )
+
+        def _objective(u: np.ndarray, tpl: FinCandidate = template) -> float:
+            nonlocal best_cd, best_cand, feasible_count
+            if np.any(u < 0.0) or np.any(u > 1.0):
+                out_pen = float(np.sum(np.maximum(0.0, -u) + np.maximum(0.0, u - 1.0)))
+                return 1e5 + 1e4 * out_pen
+            cand = tpl.with_vector(active_params, denormalize_vector(u, bounds, active_params))
+            rep = feasibility_fn(cand)
+            if not rep.feasible:
+                return 1e4 + 100.0 * len(rep.violations)
+            cd_val = drag_fn(cand)
+            feasible_count += 1
+            if cd_val < best_cd:
+                best_cd = cd_val
+                best_cand = cand
+            return cd_val
+
+        for u0 in start_units:
+            minimize(_objective, u0, method="Nelder-Mead", options={"maxiter": maxiter})
+
+    if best_cand is None:
+        return baseline_candidate, math.inf, feasible_count, False
+    return best_cand, best_cd, feasible_count, True
+
+
+def find_analytic_optimal_candidate(
+    rocket: RocketModel,
+    target_fin: FinSet,
+    target_ids: tuple[int, int, int],
+    bounds: FinDesignBounds,
+    feasibility_fn: Callable[[FinCandidate], StabilityReport],
+    config: FinOptimizationConfig,
+    apply_fn: (
+        Callable[[RocketModel, tuple[int, int, int], FinCandidate], RocketModel] | None
+    ) = None,
+    fallback_reason: str | None = None,
+) -> AnalyticPreoptSummary:
+    """
+    Pure-Python multi-variable constrained search over `estimate_analytic_drag`.
+
+    Evaluates feasible Latin Hypercube candidates followed by multi-start Nelder-Mead
+    refinement inside the feasible region so CFD always starts from a strong guess even
+    when headless OpenRocket is unavailable or cannot evaluate a custom cross-section.
+    """
+    if apply_fn is None:
+        from .parameterizer import apply_candidate_to_rocket as apply_fn
+
+    t0 = time.perf_counter()
+    baseline_cand = FinCandidate(
+        cross_section=target_fin.cross_section,
+        root_chord=target_fin.root_chord,
+        tip_chord=target_fin.tip_chord,
+        span=target_fin.span,
+        sweep_angle_deg=math.degrees(
+            math.atan2(target_fin.sweep_length, max(target_fin.span, 1e-4))
+        ),
+        thickness=target_fin.thickness,
+    )
+    active_params = tuple(p for p in config.active_params if p in bounds.__dataclass_fields__)
+    eval_count = 0
+
+    def _eval_drag(cand: FinCandidate) -> float:
+        nonlocal eval_count
+        mutated = apply_fn(rocket, target_ids, cand)
+        s_i, c_i, f_i = target_ids
+        mut_fin = mutated.stages[s_i].components[c_i].fins[f_i]
+        cd_tot, _cd_f = estimate_analytic_drag(mutated, mut_fin, config)
+        eval_count += 1
+        return float(cd_tot)
+
+    baseline_cd = _eval_drag(baseline_cand)
+    cs_pool = (
+        list(config.screen_cross_sections)
+        if config.screen_cross_sections
+        else [baseline_cand.cross_section]
+    )
+
+    best_cand, best_cd, feasible_count, found_feasible = search_constrained_optimum(
+        bounds=bounds,
+        active_params=active_params,
+        cross_sections=cs_pool,
+        baseline_candidate=baseline_cand,
+        feasibility_fn=feasibility_fn,
+        drag_fn=_eval_drag,
+        seed=config.seed + 110,
+    )
+    if not found_feasible:
+        best_cd = baseline_cd
+        notes = "No strictly feasible fin geometry found; returning baseline candidate."
+    else:
+        notes = "Multi-variable constrained LHS + Nelder-Mead over analytical drag surrogate"
+
+    elapsed = time.perf_counter() - t0
+    return AnalyticPreoptSummary(
+        engine="ork2cfd_analytic",
+        evaluations=eval_count,
+        feasible_count=feasible_count,
+        best_cd=best_cd,
+        baseline_cd=baseline_cd,
+        elapsed_sec=elapsed,
+        best_candidate=best_cand,
+        openrocket_jar=None,
+        fallback_reason=fallback_reason,
+        notes=notes,
+    )

@@ -16,6 +16,10 @@ def evaluate_profile_radius(
     shape_clipped: bool = False,
 ) -> float:
     """Evaluate exact outer radius r(x) in meters at axial coordinate local_x in [0, length]."""
+    if not math.isfinite(local_x):
+        local_x = 0.0
+    if not math.isfinite(shape_parameter):
+        shape_parameter = 0.0
     if length <= 0.0:
         return max(0.0, aft_radius)
 
@@ -138,6 +142,6 @@ def _eval_transition_radius(
 
     if "power" in shape:
         n = param if param > 0.0 else 0.5
-        return max(0.0, r_min + (r_max - r_min) * (u**n))
+        return max(0.0, r_min + (r_max - r_min) * (max(0.0, min(1.0, u)) ** n))
 
     return max(0.0, fore_r + (aft_r - fore_r) * t)

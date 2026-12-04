@@ -351,8 +351,17 @@ def test_gui_live_progress_widgets_and_theme(
         # User-selectable fin optimization parameter checkboxes & flutter defaults
         assert app.var_opt_min_flutter_fos.get() == "2.0"
         assert app.var_opt_shear_modulus_gpa.get() == "15.0"
+        assert app._current_flutter_epsilon_mode() == "swept_centroid"
+        assert "Y = 24·ε·k·P_o/π" in app.lbl_opt_flutter_formula.cget("text")
+        app.var_opt_flutter_epsilon_mode.set("Symmetric (ε = 0.25)")
+        app._on_opt_flutter_mode_change()
+        assert app._current_flutter_epsilon_mode() == "symmetric"
+        assert "Active ε = 0.25" in app.lbl_opt_flutter_formula.cget("text")
+        app.var_opt_flutter_epsilon_mode.set("Swept Centroid (ε = Cx/cr − 0.25)")
+        app._on_opt_flutter_mode_change()
+        assert app.var_opt_param_thickness.get() is True
         assert app._selected_opt_params() == (
-            ("root_chord", "tip_chord", "span", "sweep_angle_deg"),
+            ("root_chord", "tip_chord", "span", "sweep_angle_deg", "thickness"),
             (),
         )
         app.var_opt_param_root.set(False)
@@ -360,11 +369,18 @@ def test_gui_live_progress_widgets_and_theme(
         app.var_opt_param_cross_section.set(True)
         app._refresh_opt_param_summary()
         active_p, screen_cs = app._selected_opt_params()
-        assert active_p == ("span", "sweep_angle_deg")
+        assert active_p == ("span", "sweep_angle_deg", "thickness")
         assert len(screen_cs) == 3
         summary_txt = app.lbl_opt_params_summary.cget("text")
-        assert "Optimizing: Span, Sweep, Cross-Section" in summary_txt
-        assert "Locked: Root, Tip, Thickness" in summary_txt
+        assert "Optimizing: Span, Sweep, Thickness, Cross-Section" in summary_txt
+        assert "Locked: Root, Tip" in summary_txt
+
+        # Locking thickness explicitly via checkbox updates active params and summary
+        app.var_opt_param_thickness.set(False)
+        app._refresh_opt_param_summary()
+        locked_txt = app.lbl_opt_params_summary.cget("text")
+        assert "Optimizing: Span, Sweep, Cross-Section" in locked_txt
+        assert "Locked: Root, Tip, Thickness" in locked_txt
 
         # Unchecking every parameter blocks launch with a helpful error in log
         app.var_opt_param_span.set(False)
@@ -394,3 +410,100 @@ def test_cli_rejects_invalid_numeric_flags(synthetic_ork_file: Path) -> None:
         cli_main, ["optimize-fins", str(synthetic_ork_file), "--cores", "0", "--dry-run"]
     )
     assert res_opt.exit_code != 0
+
+
+def test_wave4_comma_cell_counts_nan_inf_inputs_and_auto_outdir(
+    synthetic_ork_file: Path,
+    tmp_path: Path,
+) -> None:
+    from ork2cfd.gui.app import _parse_finite_float, _parse_pos_int
+    from tests.conftest import make_synthetic_ork_xml
+
+    trk = WorkflowProgressTracker(mode="cfd_only", max_iters=200)
+    trk.start_snapshot("Launching", "dir")
+    snap = trk.on_fluent_line("---------------- 1,234,567 cells were created in :  1.50 minutes")
+    assert snap is not None and trk.mesh_cells == 1234567
+
+    assert _parse_finite_float("nan", 0.8) == pytest.approx(0.8)
+    assert _parse_finite_float("inf", 0.8) == pytest.approx(0.8)
+    assert _parse_pos_int("inf", 4) == 4
+    assert _parse_pos_int("nan", 4) == 4
+
+    second_ork = tmp_path / "second_rocket.ork"
+    second_ork.write_text(make_synthetic_ork_xml(name="SecondRocket"), encoding="utf-8")
+
+    try:
+        app = Ork2CfdApp(initial_ork=synthetic_ork_file)
+        app.withdraw()
+    except tk.TclError as exc:
+        if "display" in str(exc).lower():
+            return
+        raise
+
+    try:
+        app.var_mach.set("nan")
+        app.var_cores.set("inf")
+        cfg = app._collect_config()
+        assert cfg.flight.mach == pytest.approx(0.8)
+        assert cfg.flight.cores >= 1
+
+        # Loading another .ork updates auto-populated output directory automatically
+        assert "TestRocket_cfd" in app.var_out_dir.get()
+        app._load_ork(second_ork)
+        assert "SecondRocket_cfd" in app.var_out_dir.get()
+    finally:
+        app.destroy()
+        import gc
+
+        gc.collect()
+
+
+def test_gui_manual_bounds_and_preopt_banana29(synthetic_ork_file: Path) -> None:
+    """Verify GUI auto-bounds, manual overrides, Reset Auto, and pre-search toggle."""
+    import gc
+
+    from tests.conftest import MAIN_TEST_ORK
+
+    gc.collect()
+    ork_to_use = MAIN_TEST_ORK if MAIN_TEST_ORK.exists() else synthetic_ork_file
+    try:
+        app = Ork2CfdApp(initial_ork=ork_to_use)
+        app.withdraw()
+    except tk.TclError as exc:
+        if "display" in str(exc).lower():
+            return
+        raise
+
+    try:
+        assert app.var_opt_analytic_preopt.get() is True
+        auto_min_root = app.var_opt_min_root.get()
+        auto_max_root = app.var_opt_max_root.get()
+        assert float(auto_min_root) < float(auto_max_root)
+        assert float(app.var_opt_min_thick.get()) < float(app.var_opt_max_thick.get())
+        assert app._collect_manual_opt_bounds()["min_root_chord_m"] is None
+
+        # Switching target stage to sustainer updates bounds when multistage
+        if len(app.cmb_opt_target.cget("values")) > 1:
+            app.var_opt_target.set(app.cmb_opt_target.cget("values")[1])
+            app._on_opt_target_change()
+            sustainer_min = app.var_opt_min_root.get()
+            assert float(sustainer_min) < float(app.var_opt_max_root.get())
+
+        # Manual override produces non-None bound; invalid bound logs error without crash
+        app.var_opt_min_root.set("125.0")
+        app.var_opt_max_root.set("180.0")
+        overrides = app._collect_manual_opt_bounds()
+        assert overrides["min_root_chord_m"] == pytest.approx(0.125)
+        assert overrides["max_root_chord_m"] == pytest.approx(0.180)
+
+        app._populate_opt_bounds()
+        assert app._collect_manual_opt_bounds()["min_root_chord_m"] is None
+
+        app.var_opt_min_root.set("200.0")
+        app.var_opt_max_root.set("150.0")
+        app.var_opt_dry_run.set(True)
+        app._on_optimize_fins()
+        assert not app._is_running
+        assert "Invalid manual fin parameter bounds" in app.log_box.get("1.0", "end")
+    finally:
+        app.destroy()

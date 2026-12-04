@@ -5,14 +5,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-_CELLS_CREATED_RE = re.compile(r"(\d+)\s+cells were created", re.IGNORECASE)
-_VOL_CELLS_RE = re.compile(r"Volume mesh total cell count:\s*(\d+)", re.IGNORECASE)
+_CELLS_CREATED_RE = re.compile(r"([\d,]+)\s+cells were created", re.IGNORECASE)
+_VOL_CELLS_RE = re.compile(r"Volume mesh total cell count:\s*([\d,]+)", re.IGNORECASE)
 _ORTH_QUALITY_RE = re.compile(
     r"minimum\s+Orthogonal Quality\s*(?:of:|=)\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)",
     re.IGNORECASE,
 )
-_YPLUS_RE = re.compile(r"wall_yplus_avg\s*=\s*([0-9.]+)")
-_MACH_REPORTS_RE = re.compile(r"Mach\s+([0-9.]+)\s+reports:")
+_YPLUS_RE = re.compile(r"wall_yplus_avg\s*=\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
+_MACH_REPORTS_RE = re.compile(r"Mach\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+reports:")
 _CONV_LEVEL_RE = re.compile(
     r"Mesh Convergence Level\s+(\d+)/(\d+)(?:\s*\(mesh_scale=([0-9.]+)\))?"
 )
@@ -22,7 +22,7 @@ _CONV_SUMMARY_RE = re.compile(
 _FIN_OPT_SIM_RE = re.compile(r"Sim\s+(\d+)/(\d+)\s+\[([^\]]+)\]:\s*(.*)$")
 _ITER_ROW_RE = re.compile(
     r"^\s*(\d+)\s+"
-    r"((?:[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s+){5,9})"
+    r"((?:[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s+){3,12})"
     r"(\d+:\d{2}:\d{2})\s+"
     r"(\d+)\s*$"
 )
@@ -407,15 +407,20 @@ class WorkflowProgressTracker:
 
         iter_match = _ITER_ROW_RE.match(line)
         if iter_match:
-            cur_iter = int(iter_match.group(1))
             num_tokens = _FLOAT_TOKEN_RE.findall(iter_match.group(2))
-            eta_str = iter_match.group(3)
-            rem_iters = int(iter_match.group(4))
-            total_iters = cur_iter + rem_iters if (cur_iter + rem_iters) > 0 else self.max_iters
-            cont = float(num_tokens[0])
-            cd_conv: float | None = None
-            if len(num_tokens) >= 8 or (self._saw_cd_col and len(num_tokens) >= 7):
-                cd_conv = float(num_tokens[-1])
+            if not num_tokens:
+                return None
+            try:
+                cur_iter = int(iter_match.group(1))
+                eta_str = iter_match.group(3)
+                rem_iters = int(iter_match.group(4))
+                total_iters = cur_iter + rem_iters if (cur_iter + rem_iters) > 0 else self.max_iters
+                cont = float(num_tokens[0])
+                cd_conv: float | None = None
+                if len(num_tokens) >= 8 or (self._saw_cd_col and len(num_tokens) >= 7):
+                    cd_conv = float(num_tokens[-1])
+            except ValueError:
+                return None
 
             sub_frac = 0.44 + 0.50 * min(1.0, max(0.0, cur_iter / max(1, total_iters)))
             frac = self._map_cfd_fraction(sub_frac)
@@ -447,7 +452,10 @@ class WorkflowProgressTracker:
 
         cells_m = _CELLS_CREATED_RE.search(line) or _VOL_CELLS_RE.search(line)
         if cells_m:
-            self.mesh_cells = int(cells_m.group(1))
+            try:
+                self.mesh_cells = int(cells_m.group(1).replace(",", ""))
+            except ValueError:
+                return None
             frac = self._map_cfd_fraction(0.32)
             return ProgressSnapshot(
                 phase_key="fluent_volume_mesh",
@@ -517,7 +525,10 @@ class WorkflowProgressTracker:
 
         mach_m = _MACH_REPORTS_RE.search(line)
         if mach_m:
-            self.last_mach = float(mach_m.group(1))
+            try:
+                self.last_mach = float(mach_m.group(1))
+            except ValueError:
+                return None
             frac = self._map_cfd_fraction(0.96)
             return ProgressSnapshot(
                 phase_key="fluent_post",

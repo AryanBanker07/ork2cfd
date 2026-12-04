@@ -8,7 +8,10 @@ from .exceptions import (
     GeometryValidationError,
     Ork2CfdError,
     OrkParseError,
+    WorkFileError,
 )
+from .run_log import RunLogManager, get_run_log
+from .workfile import WorkProject, load_work_file, save_work_file
 
 __all__ = [
     "__version__",
@@ -17,4 +20,10 @@ __all__ = [
     "GeometryBuildError",
     "GeometryValidationError",
     "AnsysError",
+    "WorkFileError",
+    "RunLogManager",
+    "get_run_log",
+    "WorkProject",
+    "load_work_file",
+    "save_work_file",
 ]

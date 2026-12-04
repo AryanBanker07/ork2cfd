@@ -135,21 +135,28 @@ def compute_gci_metrics(
         if abs(eps21) <= 1e-12:
             return 0.0, round(f1, 6), 2.0
 
-        if (eps21 * eps32) > 0.0 and abs(eps32) > abs(eps21) * 1.01:
+        if (eps21 * eps32) > 0.0:
             p = 2.0
             ln_r21 = math.log(r21)
             ratio_term = math.log(abs(eps32 / eps21))
+            converged_p = False
             for _ in range(25):
                 q = (
                     math.log(max(1e-9, (r21**p - 1.0) / max(r32**p - 1.0, 1e-9)))
                     if abs(r21 - r32) > 1e-4
                     else 0.0
                 )
-                p_next = max(0.5, min(4.0, abs(ratio_term + q) / ln_r21))
+                if ratio_term + q <= 0.0:
+                    converged_p = False
+                    break
+                p_next = max(0.5, min(4.0, (ratio_term + q) / ln_r21))
+                converged_p = True
                 if abs(p_next - p) < 1e-6:
                     p = p_next
                     break
                 p = p_next
+            if not converged_p:
+                p = 2.0
         else:
             p = 2.0
     else:
@@ -538,7 +545,7 @@ def _solved_artifact_paths(out_dir: Path) -> list[Path]:
         p = out_dir / fixed
         if p.exists():
             candidates.append(p)
-    for pattern in ("*.cas.h5", "*.dat.h5", "*_mach.png", "*_pressure.png"):
+    for pattern in ("*.msh.h5", "*.cas.h5", "*.dat.h5", "*_mach.png", "*_pressure.png"):
         for p in sorted(out_dir.glob(pattern)):
             if not p.name.startswith("_") and p.is_file():
                 candidates.append(p)
@@ -613,6 +620,8 @@ def run_mesh_convergence_blocking(
                 mesh_scale=scale,
                 **extra,
             )
+        from .fluent_launcher import _is_mpi_error
+
         try:
             return run_fluent_solve_blocking(
                 output_dir=out_dir,
@@ -623,9 +632,11 @@ def run_mesh_convergence_blocking(
                 line_callback=line_callback,
                 mpi=active_mpi[0],
                 mesh_scale=scale,
+                allow_mpi_fallback=False,
+                clear_convergence_report=False,
             )
         except AnsysError as exc:
-            if active_mpi[0] is not None:
+            if active_mpi[0] is not None or not _is_mpi_error(str(exc)):
                 raise
             _emit(f"[ork2cfd] Default MPI failed ({exc}); retrying with -mpi=msmpi...")
             res_msmpi = run_fluent_solve_blocking(
@@ -637,6 +648,8 @@ def run_mesh_convergence_blocking(
                 line_callback=line_callback,
                 mpi="msmpi",
                 mesh_scale=scale,
+                allow_mpi_fallback=False,
+                clear_convergence_report=False,
             )
             active_mpi[0] = "msmpi"
             return res_msmpi
@@ -697,7 +710,18 @@ def run_mesh_convergence_blocking(
         curr_cells = solved.mesh_cells
         curr_orth = solved.min_orth_quality
 
-        ok_cd, bad_reason = is_valid_aerodynamic_cd(curr_cd, curr_yplus)
+        ok_cd = True
+        bad_reason = "ok"
+        for m_run in solved.runs:
+            if m_run.diverged:
+                ok_cd = False
+                bad_reason = f"Mach {m_run.mach:.2f} marked diverged (Cd={m_run.total_cd:.4f})"
+                break
+            ok_cd, bad_reason = is_valid_aerodynamic_cd(
+                float(m_run.total_cd), m_run.wall_yplus_avg
+            )
+            if not ok_cd:
+                break
         if not ok_cd:
             if idx == 1 or last_valid_result is None:
                 raise AnsysError(

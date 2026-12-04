@@ -12,7 +12,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..ansys.detector import select_best_installation
-from ..ansys.fluent_launcher import find_solved_files, parse_cfd_results, run_fluent_solve_blocking
+from ..ansys.fluent_launcher import (
+    _is_mpi_error,
+    find_solved_files,
+    parse_cfd_results,
+    run_fluent_solve_blocking,
+)
 from ..ansys.mesh_convergence import is_valid_aerodynamic_cd, run_mesh_convergence_blocking
 from ..exceptions import AnsysError, Ork2CfdError
 from ..models.cfd import (
@@ -26,15 +31,24 @@ from ..models.cfd import (
     MeshPreset,
     PipelineConfig,
 )
-from ..models.rocket import RocketModel
+from ..models.rocket import FinCrossSection, RocketModel
 from ..parser.ork_parser import parse_ork_file
 from ..physics.atmosphere import compute_atmosphere
 from ..physics.regime import recommend_solver
 from ..physics.resources import recommend_resources
 from ..pipeline import run_pipeline, sanitize_stem
-from .constraints import estimate_cg_from_ork, evaluate_constraints
+from .constraints import (
+    FLUTTER_FORMULA_DISPLAY,
+    compute_barrowman_cp,
+    compute_flutter_thickness_sensitivity,
+    compute_mach_cone_diagnostics,
+    estimate_cg_from_ork,
+    evaluate_constraints,
+    normalize_flutter_epsilon_mode,
+)
 from .models import (
     ACTIVE_CONTINUOUS_PARAMS,
+    AnalyticPreoptSummary,
     FinCandidate,
     FinDesignBounds,
     FinOptimizationConfig,
@@ -42,6 +56,7 @@ from .models import (
     LockedMeshCharacteristics,
     SimEvaluation,
 )
+from .openrocket_bridge import run_openrocket_preopt
 from .parameterizer import (
     apply_candidate_to_rocket,
     candidate_from_fin,
@@ -53,6 +68,7 @@ from .plots import render_fluent_hdf5_contours, render_optimization_cd_plot
 from .surrogate import (
     GaussianProcessSurrogate,
     estimate_analytic_drag,
+    find_analytic_optimal_candidate,
     propose_next_bo_candidate,
     sample_feasible_lhs,
 )
@@ -151,6 +167,9 @@ def _write_outputs(
     best_step_path: Path | None = None,
     locked_mesh: LockedMeshCharacteristics | None = None,
     config_signature: dict[str, object] | None = None,
+    analytic_preopt: AnalyticPreoptSummary | None = None,
+    best_override: SimEvaluation | None = None,
+    coupled_full_stack_sm_cal: float | None = None,
 ) -> tuple[Path, Path, Path, Path | None]:
     """Write checkpoint JSON, summary CSV, Cd vs fin shape plot, and Markdown report."""
     history_path = output_dir / "optimization_history.json"
@@ -162,14 +181,19 @@ def _write_outputs(
     valid_evals = [e for e in evals if not e.diverged]
     feasible_evals = [e for e in valid_evals if e.stability.feasible]
     best = (
-        min(feasible_evals or valid_evals or evals, key=lambda e: e.cd_total)
-        if evals
-        else None
+        best_override
+        if best_override is not None
+        else (
+            min(feasible_evals or valid_evals or evals, key=lambda e: e.cd_total)
+            if evals
+            else None
+        )
     )
 
     active_params = list(dict.fromkeys(config.active_params))
     locked_params = [p for p in ACTIVE_CONTINUOUS_PARAMS if p not in active_params]
     screened_cs = [cs.value for cs in config.screen_cross_sections]
+    verify_cs = [cs.value for cs in config.verify_cross_sections]
 
     history_payload = {
         "stem": stem,
@@ -180,14 +204,29 @@ def _write_outputs(
         "min_static_margin_cal": config.min_static_margin_cal,
         "min_flutter_sf": config.min_flutter_sf,
         "fin_shear_modulus_pa": config.fin_shear_modulus_pa,
+        "flutter_epsilon_mode": normalize_flutter_epsilon_mode(config.flutter_epsilon_mode),
+        "flutter_formula": FLUTTER_FORMULA_DISPLAY,
+        "max_taper_ratio": round(float(config.max_taper_ratio), 4),
+        "max_aft_overhang_m": (
+            round(float(config.max_aft_overhang_m), 5)
+            if config.max_aft_overhang_m is not None
+            else None
+        ),
         "cg_x_m": round(cg_x_m, 5),
         "cg_source": cg_source,
+        "coupled_full_stack_sm": (
+            round(float(coupled_full_stack_sm_cal), 4)
+            if coupled_full_stack_sm_cal is not None
+            else None
+        ),
         "active_params": active_params,
         "locked_params": locked_params,
         "screen_cross_sections": screened_cs,
+        "verify_cross_sections": verify_cs,
         "config_signature": config_signature,
         "bounds": bounds.to_dict(),
         "locked_mesh": locked_mesh.to_dict() if locked_mesh is not None else None,
+        "analytic_preopt": analytic_preopt.to_dict() if analytic_preopt is not None else None,
         "evaluations": [e.to_dict() for e in evals],
     }
     history_path.write_text(json.dumps(history_payload, indent=2), encoding="utf-8")
@@ -218,6 +257,7 @@ def _write_outputs(
             "cd_airframe",
             "diverged",
             "flutter_fos",
+            "flutter_epsilon",
         ])
         base_cd = baseline.cd_total if baseline and baseline.cd_total > 0 else None
         for ev in evals:
@@ -251,6 +291,7 @@ def _write_outputs(
                 f"{cd_air_val:.6f}" if cd_air_val is not None else "",
                 ev.diverged,
                 f"{s.flutter_fos:.2f}" if s.flutter_fos is not None else "",
+                f"{s.flutter_epsilon:.4f}" if s.flutter_epsilon is not None else "",
             ])
 
     if evals:
@@ -262,6 +303,7 @@ def _write_outputs(
                 rocket_name=stem,
                 target_stage_name=target_stage_name,
                 min_sm_cal=config.min_static_margin_cal,
+                thickness_locked=("thickness" not in active_params),
             )
 
     if baseline is not None and best is not None:
@@ -290,10 +332,8 @@ def _write_outputs(
                 f"| `{best.cd_fins:.6f}` | `{best.cd_fins - baseline.cd_fins:+.6f}` |"
             )
         opt_labels = list(active_params) + (["cross_section"] if screened_cs else [])
-        locked_labels = list(locked_params) + ([] if screened_cs else ["cross_section"]) + [
-            "thickness"
-        ]
-        cs_change = "—" if screened_cs else "0 (locked)"
+        locked_labels = list(locked_params) + ([] if screened_cs else ["cross_section"])
+        cs_change = "varied" if screened_cs else "0 (locked)"
         root_change = (
             f"{(oc.root_chord - bc.root_chord) * 1000:+.2f}"
             if "root_chord" in active_params
@@ -314,26 +354,89 @@ def _write_outputs(
             if "sweep_angle_deg" in active_params
             else "0.00 (locked)"
         )
+        thick_change = (
+            f"{(oc.thickness - bc.thickness) * 1000:+.2f}"
+            if "thickness" in active_params
+            else "0.00 (locked)"
+        )
+        bound_bits = []
+        if "root_chord" in active_params:
+            bound_bits.append(
+                f"root=[{bounds.root_chord[0]*1000:.1f}, {bounds.root_chord[1]*1000:.1f}]mm"
+            )
+        if "tip_chord" in active_params:
+            bound_bits.append(
+                f"tip=[{bounds.tip_chord[0]*1000:.1f}, {bounds.tip_chord[1]*1000:.1f}]mm"
+            )
+        if "span" in active_params:
+            bound_bits.append(
+                f"span=[{bounds.span[0]*1000:.1f}, {bounds.span[1]*1000:.1f}]mm"
+            )
+        if "sweep_angle_deg" in active_params:
+            bound_bits.append(
+                f"sweep=[{bounds.sweep_angle_deg[0]:.1f}, {bounds.sweep_angle_deg[1]:.1f}]°"
+            )
+        if "thickness" in active_params:
+            bound_bits.append(
+                f"t=[{bounds.thickness[0]*1000:.2f}, {bounds.thickness[1]*1000:.2f}]mm"
+            )
+        thick_header = (
+            f"- **Fin Thickness Bounds:** `[{bounds.thickness[0] * 1000:.2f}, "
+            f"{bounds.thickness[1] * 1000:.2f}] mm`"
+            if "thickness" in active_params
+            else f"- **Fixed Fin Thickness:** `{oc.thickness * 1000:.2f} mm`"
+        )
+        bounds_line = (
+            f"- **Search Bounds:** `{' | '.join(bound_bits)}`"
+            if bound_bits
+            else "- **Search Bounds:** `continuous parameters locked`"
+        )
+        eps_mode = normalize_flutter_epsilon_mode(config.flutter_epsilon_mode)
+        eps_mode_desc = (
+            "swept trapezoid centroid (ε = C_x/c_r - 0.25)"
+            if eps_mode == "swept_centroid"
+            else "fixed symmetric (ε = 0.25, Y = 270.92 kPa)"
+        )
         flutter_note = (
             f"V_f >= {config.min_flutter_sf:.2f} × V_flight "
-            f"(G = {config.fin_shear_modulus_pa / 1e9:.2f} GPa)"
+            f"(G_E = {config.fin_shear_modulus_pa / 1e9:.2f} GPa, mode = {eps_mode_desc})"
             if config.min_flutter_sf > 0.0
-            else f"disabled (FOS = 0, G = {config.fin_shear_modulus_pa / 1e9:.2f} GPa)"
+            else (
+                f"disabled (FOS = 0, G_E = {config.fin_shear_modulus_pa / 1e9:.2f} GPa, "
+                f"mode = {eps_mode_desc})"
+            )
         )
-        bs_fos = f"{bs.flutter_fos:.2f}" if bs.flutter_fos is not None else "—"
-        os_fos = f"{os_.flutter_fos:.2f}" if os_.flutter_fos is not None else "—"
+        bs_fos = f"{bs.flutter_fos:.2f}" if bs.flutter_fos is not None else "N/A"
+        os_fos = f"{os_.flutter_fos:.2f}" if os_.flutter_fos is not None else "N/A"
         fos_delta = (
             f"{os_.flutter_fos - bs.flutter_fos:+.2f}"
             if (bs.flutter_fos is not None and os_.flutter_fos is not None)
-            else "—"
+            else "N/A"
+        )
+        bs_eps = f"{bs.flutter_epsilon:.3f}" if bs.flutter_epsilon is not None else "N/A"
+        os_eps = f"{os_.flutter_epsilon:.3f}" if os_.flutter_epsilon is not None else "N/A"
+        eps_delta = (
+            f"{os_.flutter_epsilon - bs.flutter_epsilon:+.3f}"
+            if (bs.flutter_epsilon is not None and os_.flutter_epsilon is not None)
+            else "N/A"
+        )
+        overhang_line = (
+            "- **Max Aft Overhang Constraint:** "
+            f"`m + c_t - c_r <= {config.max_aft_overhang_m * 1000:.1f} mm`"
+            if config.max_aft_overhang_m is not None
+            else "- **Max Aft Overhang Constraint:** `unconstrained`"
         )
         lines = [
-            f"# Fin Shape Optimization Report — {stem}",
+            f"# Fin Shape Optimization Report - {stem}",
             "",
             f"- **Target Stage Optimized:** `{target_stage_name}` (all other stages kept fixed)",
             f"- **Optimized Parameters:** `{', '.join(opt_labels) if opt_labels else 'none'}`",
-            f"- **Locked Parameters:** `{', '.join(locked_labels)}`",
-            f"- **Fixed Fin Thickness:** `{oc.thickness * 1000:.2f} mm`",
+            (
+                f"- **Locked Parameters:** "
+                f"`{', '.join(locked_labels) if locked_labels else 'none'}`"
+            ),
+            thick_header,
+            bounds_line,
             (
                 f"- **Flight Point:** Mach `{config.mach:.2f}` @ "
                 f"`{config.altitude_m:.1f} m`, AoA `{config.aoa_deg:.1f}°`"
@@ -343,6 +446,16 @@ def _write_outputs(
                 f"(`X_cg = {cg_x_m:.3f} m`, source: `{cg_source}`)"
             ),
             f"- **Flutter Constraint:** `{flutter_note}`",
+            (
+                f"- **Max Taper Ratio Constraint:** `c_t / c_r <= {config.max_taper_ratio:.3f}`"
+                if config.max_taper_ratio < 1.0 - 1e-6
+                else "- **Max Taper Ratio Constraint:** `c_t / c_r <= 1.000`"
+            ),
+            overhang_line,
+            (
+                "- **Flutter Formula (Updated NACA TN 4197 / Bennett PoF #615 & #617):** "
+                f"`{FLUTTER_FORMULA_DISPLAY}`"
+            ),
             (
                 f"- **Evaluations Completed:** `{len(evals)} / {config.max_sims}` "
                 f"(`dry_run={best.is_dry_run}`)"
@@ -374,7 +487,7 @@ def _write_outputs(
             ),
             (
                 f"| Thickness (mm) | `{bc.thickness*1000:.2f}` "
-                f"| `{oc.thickness*1000:.2f}` | `0.00 (locked)` |"
+                f"| `{oc.thickness*1000:.2f}` | `{thick_change}` |"
             ),
             (
                 f"| Barrowman $X_{{CP}}$ (m) | `{bs.x_cp_m:.4f}` "
@@ -394,6 +507,11 @@ def _write_outputs(
                 f"| Flutter FOS ($V_f / V$) | `{bs_fos}` "
                 f"| `{os_fos}` "
                 f"| `{fos_delta}` |"
+            ),
+            (
+                f"| Flutter Offset $\\varepsilon$ | `{bs_eps}` "
+                f"| `{os_eps}` "
+                f"| `{eps_delta}` |"
             ),
             (
                 f"| **{scope_lbl}** | **`{baseline.cd_total:.6f}`** "
@@ -421,6 +539,112 @@ def _write_outputs(
             lines.append(f"- **Optimized `.ork`:** `{optimized_ork_path.name}`")
         if best_step_path is not None:
             lines.append(f"- **Optimized CAD STEP:** `{best_step_path}`")
+        if analytic_preopt is not None:
+            pc = analytic_preopt.best_candidate
+            lines.extend([
+                "",
+                "## Pre-CFD Analytical / OpenRocket Search",
+                "",
+                f"- **Engine:** `{analytic_preopt.engine}`",
+                (
+                    f"- **Evaluations:** `{analytic_preopt.evaluations}` "
+                    f"(`{analytic_preopt.feasible_count}` feasible) in "
+                    f"`{analytic_preopt.elapsed_sec:.2f} s`"
+                ),
+                (
+                    f"- **Pre-Search $C_D$ Reduction:** `{analytic_preopt.baseline_cd:.6f}` -> "
+                    f"`{analytic_preopt.best_cd:.6f}`"
+                ),
+                (
+                    f"- **Seeded Candidate (Sim 2):** `cs={pc.cross_section.value}`, "
+                    f"`cr={pc.root_chord*1000:.2f} mm`, `ct={pc.tip_chord*1000:.2f} mm`, "
+                    f"`span={pc.span*1000:.2f} mm`, `sweep={pc.sweep_angle_deg:.2f}°`, "
+                    f"`t={pc.thickness*1000:.2f} mm`"
+                ),
+            ])
+            if analytic_preopt.fallback_reason:
+                lines.append(f"- **Fallback Reason:** `{analytic_preopt.fallback_reason}`")
+
+        # Supersonic Mach-cone diagnostics
+        if config.mach > 1.0:
+            mc_diag = compute_mach_cone_diagnostics(config.mach, oc.sweep_angle_deg)
+            le_state = (
+                "Subsonic leading edge (weak compression wave)"
+                if mc_diag.is_subsonic_leading_edge
+                else "Supersonic leading edge (detached/oblique bow shock wave drag)"
+            )
+            lines.extend([
+                "",
+                "## Supersonic Leading-Edge Mach-Cone Diagnostic",
+                "",
+                (
+                    f"- **Mach Cone Sweep Boundary ($\\Lambda_{{\\text{{Mach}}}}$):** "
+                    f"`{mc_diag.mach_cone_sweep_deg:.2f}°` at Mach `{mc_diag.mach:.2f}`"
+                ),
+                (
+                    f"- **Optimized LE Sweep ($\\Lambda_{{\\text{{LE}}}}$):** "
+                    f"`{mc_diag.sweep_angle_deg:.2f}°` -> Normal Mach "
+                    f"$M_n = M_\\infty \\cos\\Lambda_{{\\text{{LE}}}}$ = "
+                    f"`{mc_diag.normal_mach:.3f}` (**{le_state}**)"
+                ),
+            ])
+
+        # Composite Shear Modulus (G_E) Thickness Sensitivity
+        target_fos_sens = config.min_flutter_sf if config.min_flutter_sf > 0.0 else 2.0
+        ge_rows = compute_flutter_thickness_sensitivity(
+            oc,
+            mach=config.mach,
+            altitude_m=config.altitude_m,
+            target_fos=target_fos_sens,
+            epsilon_mode=eps_mode,
+        )
+        lines.extend([
+            "",
+            (
+                f"## Composite Shear Modulus ($G_E$) Thickness Sizing "
+                f"(`FOS = {target_fos_sens:.2f}`)"
+            ),
+            "",
+            "| Laminate Class | Effective $G_E$ (GPa) | Required Plate Thickness (mm) |",
+            "| :--- | ---: | ---: |",
+        ])
+        for gr in ge_rows:
+            lines.append(
+                f"| {gr.label} | `{gr.shear_modulus_gpa:.1f}` | `{gr.required_thickness_mm:.2f}` |"
+            )
+        if config.mach >= 1.2 and (
+            oc.thickness >= 0.004
+            or oc.cross_section != FinCrossSection.SQUARE
+            or any(e.phase == "verify_profile" for e in evals)
+        ):
+            lines.extend([
+                "",
+                (
+                    "- **Bevel Stiffness Advisory:** Beveling thick supersonic fins (`t >= 4 mm`) "
+                    "to `double_wedge` or `airfoil` cuts pressure wave drag strongly, "
+                    "but reduces torsional rigidity ($J \\propto t^3$) relative to a flat "
+                    "plate of identical max thickness. Retaining a `50% to 60%` central flat "
+                    "plateau with `15° to 20°` chamfers preserves flat-plate flutter margin."
+                ),
+            ])
+
+        if coupled_full_stack_sm_cal is not None:
+            sm_status = (
+                "PASS"
+                if coupled_full_stack_sm_cal >= config.min_static_margin_cal
+                else f"BELOW TARGET (< {config.min_static_margin_cal:.2f} cal)"
+            )
+            lines.extend([
+                "",
+                "## Coupled Full-Stack Static Margin Advisory",
+                "",
+                (
+                    f"- **Full-Stack Barrowman SM (All Stages):** "
+                    f"`{coupled_full_stack_sm_cal:.3f} cal` ({sm_status}). "
+                    "When optimizing an isolated upper stage independently, always "
+                    "re-verify full-stack pad stability with the lower booster fins attached."
+                ),
+            ])
         report_path.write_text("\n".join(lines), encoding="utf-8")
 
     return history_path, csv_path, report_path, cd_plot_path
@@ -614,7 +838,7 @@ def _default_fluent_evaluator(
                     **solve_kw,
                 )
             except AnsysError as exc:
-                if preferred_mpi[0] is not None:
+                if preferred_mpi[0] is not None or not _is_mpi_error(exc):
                     raise
                 print(
                     f"[ork2cfd] Sim {sim_idx} default MPI failed ({exc}); "
@@ -677,7 +901,7 @@ def run_fin_optimization(
     if not dedup_params and not cfg.screen_cross_sections:
         raise Ork2CfdError(
             "Select at least one fin parameter to optimize "
-            "(root_chord, tip_chord, span, sweep_angle_deg, or cross_section)."
+            "(root_chord, tip_chord, span, sweep_angle_deg, thickness, or cross_section)."
         )
     if dedup_params != cfg.active_params:
         cfg = dataclasses.replace(cfg, active_params=dedup_params)
@@ -691,11 +915,26 @@ def run_fin_optimization(
     sim_rocket = full_rocket.select_stages(cfg.stage_selection)
     stem = sanitize_stem(sim_rocket.name)
 
-    target_ids, target_stage, parent_comp, target_fin = resolve_target_fin(
-        sim_rocket, cfg.target_fin_stage
-    )
-    # Map target stage index directly to full_rocket so identical stage names never collide
-    full_target_ids = (selected_indices[target_ids[0]], target_ids[1], target_ids[2])
+    try:
+        target_ids, target_stage, parent_comp, target_fin = resolve_target_fin(
+            sim_rocket, cfg.target_fin_stage
+        )
+        # Map target stage index directly to full_rocket so identical stage names never collide
+        full_target_ids = (selected_indices[target_ids[0]], target_ids[1], target_ids[2])
+    except Ork2CfdError:
+        full_target_ids, _f_stage, _f_comp, _f_fin = resolve_target_fin(
+            full_rocket, cfg.target_fin_stage
+        )
+        if full_target_ids[0] not in selected_indices:
+            raise Ork2CfdError(
+                f"Target fin stage '{cfg.target_fin_stage}' is not included in active "
+                f"stage selection '{cfg.stage_selection}'."
+            ) from None
+        sim_s_idx = selected_indices.index(full_target_ids[0])
+        target_ids = (sim_s_idx, full_target_ids[1], full_target_ids[2])
+        target_stage = sim_rocket.stages[sim_s_idx]
+        parent_comp = target_stage.components[target_ids[1]]
+        target_fin = parent_comp.fins[target_ids[2]]
 
     stage_offset_m = (
         full_rocket.stages[selected_indices[0]].axial_start if selected_indices else 0.0
@@ -711,7 +950,7 @@ def run_fin_optimization(
     else:
         cg_x_m, cg_source = estimate_cg_from_ork(src_ork, cfg.stage_selection)
 
-    design_bounds = bounds or default_bounds_for_fin(target_fin, parent_comp)
+    design_bounds = bounds or default_bounds_for_fin(target_fin, parent_comp, config=cfg)
     base_candidate = candidate_from_fin(target_fin)
     domain_mode = resolve_domain_mode(sim_rocket, cfg)
     config_signature: dict[str, object] = {
@@ -725,17 +964,47 @@ def run_fin_optimization(
         "min_static_margin_cal": round(float(cfg.min_static_margin_cal), 4),
         "min_flutter_sf": round(float(cfg.min_flutter_sf), 4),
         "fin_shear_modulus_pa": round(float(cfg.fin_shear_modulus_pa), 1),
+        "flutter_epsilon_mode": normalize_flutter_epsilon_mode(cfg.flutter_epsilon_mode),
         "cg_x_m": round(float(cg_x_m), 5),
         "active_params": list(cfg.active_params),
         "screen_cross_sections": [cs.value for cs in cfg.screen_cross_sections],
         "dry_run": bool(cfg.dry_run),
     }
+    if cfg.min_root_chord_m is not None:
+        config_signature["min_root_chord_m"] = round(float(cfg.min_root_chord_m), 6)
+    if cfg.max_root_chord_m is not None:
+        config_signature["max_root_chord_m"] = round(float(cfg.max_root_chord_m), 6)
+    if cfg.min_tip_chord_m is not None:
+        config_signature["min_tip_chord_m"] = round(float(cfg.min_tip_chord_m), 6)
+    if cfg.max_tip_chord_m is not None:
+        config_signature["max_tip_chord_m"] = round(float(cfg.max_tip_chord_m), 6)
+    if cfg.min_span_m is not None:
+        config_signature["min_span_m"] = round(float(cfg.min_span_m), 6)
+    if cfg.max_span_m is not None:
+        config_signature["max_span_m"] = round(float(cfg.max_span_m), 6)
+    if cfg.min_sweep_angle_deg is not None:
+        config_signature["min_sweep_angle_deg"] = round(float(cfg.min_sweep_angle_deg), 4)
+    if cfg.max_sweep_angle_deg is not None:
+        config_signature["max_sweep_angle_deg"] = round(float(cfg.max_sweep_angle_deg), 4)
+    if cfg.min_thickness_m is not None:
+        config_signature["min_thickness_m"] = round(float(cfg.min_thickness_m), 6)
+    if cfg.max_thickness_m is not None:
+        config_signature["max_thickness_m"] = round(float(cfg.max_thickness_m), 6)
+    if cfg.max_taper_ratio < 1.0 - 1e-6:
+        config_signature["max_taper_ratio"] = round(float(cfg.max_taper_ratio), 4)
+    if cfg.max_aft_overhang_m is not None:
+        config_signature["max_aft_overhang_m"] = round(float(cfg.max_aft_overhang_m), 5)
+    if cfg.verify_cross_sections:
+        config_signature["verify_cross_sections"] = [cs.value for cs in cfg.verify_cross_sections]
+    if not cfg.use_analytic_preopt:
+        config_signature["use_analytic_preopt"] = False
+    if cfg.analytic_only_then_cfd:
+        config_signature["analytic_only_then_cfd"] = True
 
     def _check_feasibility(cand: FinCandidate) -> tuple[RocketModel, object]:
         mutated = apply_candidate_to_rocket(sim_rocket, target_ids, cand)
-        mutated_fin = mutated.stages[target_ids[0]].components[target_ids[1]].fins[target_ids[2]]
         stab = evaluate_constraints(
-            mutated, mutated_fin, parent_comp, cand, cg_x_m, cg_source, cfg
+            mutated, target_fin, parent_comp, cand, cg_x_m, cg_source, cfg
         )
         return mutated, stab
 
@@ -757,6 +1026,7 @@ def run_fin_optimization(
     history_file = out_dir / "optimization_history.json"
     evals: list[SimEvaluation] = []
     initial_locked_mesh: LockedMeshCharacteristics | None = None
+    initial_preopt: AnalyticPreoptSummary | None = None
     if cfg.resume and history_file.exists():
         try:
             saved = json.loads(history_file.read_text(encoding="utf-8"))
@@ -766,9 +1036,13 @@ def run_fin_optimization(
                     initial_locked_mesh = LockedMeshCharacteristics.from_dict(
                         saved["locked_mesh"]
                     )
+                if isinstance(saved.get("analytic_preopt"), dict):
+                    initial_preopt = AnalyticPreoptSummary.from_dict(saved["analytic_preopt"])
         except Exception:
             evals = []
             initial_locked_mesh = None
+            initial_preopt = None
+    analytic_preopt_box: list[AnalyticPreoptSummary | None] = [initial_preopt]
     if initial_locked_mesh is None and cfg.mesh_convergence_source is not None:
         initial_locked_mesh = load_locked_mesh_from_convergence(
             cfg.mesh_convergence_source,
@@ -809,7 +1083,7 @@ def run_fin_optimization(
                 f"Sim {sim_idx}/{cfg.max_sims} [{phase}]: {cand.cross_section.value} "
                 f"cr={cand.root_chord*1000:.0f} ct={cand.tip_chord*1000:.0f} "
                 f"span={cand.span*1000:.0f} sweep={cand.sweep_angle_deg:.1f}° "
-                f"(SM={stab.static_margin_cal:.2f} cal)",
+                f"t={cand.thickness*1000:.2f} (SM={stab.static_margin_cal:.2f} cal)",
                 min(0.92, sim_idx / max(cfg.max_sims, 1)),
             )
 
@@ -847,7 +1121,8 @@ def run_fin_optimization(
                             f"Sim {sim_idx} [{phase}] | {cand.cross_section.value} "
                             f"cr={cand.root_chord*1000:.0f} ct={cand.tip_chord*1000:.0f} "
                             f"span={cand.span*1000:.0f} sweep={cand.sweep_angle_deg:.1f}° "
-                            f"| Cd={cd_tot:.5f} | SM={stab.static_margin_cal:.2f} cal"
+                            f"t={cand.thickness*1000:.2f} | Cd={cd_tot:.5f} "
+                            f"| SM={stab.static_margin_cal:.2f} cal"
                         ),
                         rocket=mutated,
                         target_fin=mutated_fin,
@@ -906,143 +1181,379 @@ def run_fin_optimization(
             evals,
             locked_mesh=locked_mesh_box[0],
             config_signature=config_signature,
+            analytic_preopt=analytic_preopt_box[0],
         )
         if eval_callback is not None:
             eval_callback(list(evals))
         return ev
 
-    # Phase 1: Baseline + cross-section screening (fixed planform)
-    if not evals:
-        _run_one("baseline", base_candidate)
-
-    tested_cs = {ev.candidate.cross_section for ev in evals}
-    for cs in cfg.screen_cross_sections:
-        if len(evals) >= cfg.max_sims:
-            break
-        if cs not in tested_cs:
-            screen_cand = FinCandidate(
-                cross_section=cs,
-                root_chord=base_candidate.root_chord,
-                tip_chord=base_candidate.tip_chord,
-                span=base_candidate.span,
-                sweep_angle_deg=base_candidate.sweep_angle_deg,
-                thickness=base_candidate.thickness,
+    if cfg.analytic_only_then_cfd:
+        # Fast Analytic-Proxy-Only workflow: find best feasible fin analytically / OpenRocket,
+        # apply it to the rocket, and run one single CFD simulation on that optimized geometry.
+        if not evals:
+            base_mut, base_stab = _check_feasibility(base_candidate)
+            base_fin_m = (
+                base_mut.stages[target_ids[0]].components[target_ids[1]].fins[target_ids[2]]
             )
-            _run_one("cross_section_screen", screen_cand)
-            tested_cs.add(cs)
+            base_cd_an, base_fins_an = estimate_analytic_drag(base_mut, base_fin_m, cfg)
+            base_ev = SimEvaluation(
+                sim_index=1,
+                phase="analytic_baseline",
+                candidate=base_candidate,
+                stability=base_stab,
+                cd_total=base_cd_an,
+                cd_fins=base_fins_an,
+                run_dir=str(out_dir / "sim_01_analytic_baseline"),
+                is_dry_run=True,
+            )
+            evals.append(base_ev)
+            if eval_callback is not None:
+                eval_callback(list(evals))
 
-    screen_pool = [
-        e for e in evals if e.phase in {"baseline", "cross_section_screen"} and not e.diverged
-    ] or [e for e in evals if e.phase in {"baseline", "cross_section_screen"}]
-    feas_screen = [e for e in screen_pool if e.stability.feasible]
-    best_cs = min(feas_screen or screen_pool, key=lambda e: e.cd_total).candidate.cross_section
+        if progress_callback is not None:
+            progress_callback(
+                "Running analytic / OpenRocket proxy optimization (no multi-sim BO)...",
+                0.15,
+            )
 
-    cs_template = FinCandidate(
-        cross_section=best_cs,
-        root_chord=base_candidate.root_chord,
-        tip_chord=base_candidate.tip_chord,
-        span=base_candidate.span,
-        sweep_angle_deg=base_candidate.sweep_angle_deg,
-        thickness=base_candidate.thickness,
-    )
+        # Screen candidate cross-sections analytically if requested
+        best_cs = base_candidate.cross_section
+        if cfg.screen_cross_sections:
+            cs_cands = [base_candidate.cross_section] + [
+                cs for cs in cfg.screen_cross_sections if cs != base_candidate.cross_section
+            ]
+            best_cs_cd = float("inf")
+            for cs in cs_cands:
+                sc_cand = dataclasses.replace(base_candidate, cross_section=cs)
+                sc_mut, sc_stab = _check_feasibility(sc_cand)
+                sc_fin = sc_mut.stages[target_ids[0]].components[target_ids[1]].fins[target_ids[2]]
+                sc_cd, _ = estimate_analytic_drag(sc_mut, sc_fin, cfg)
+                if sc_stab.feasible and sc_cd < best_cs_cd:
+                    best_cs_cd = sc_cd
+                    best_cs = cs
 
-    reserve_verify = (
-        1
-        if (cfg.verify_final and cfg.max_sims >= 8 and (not cfg.dry_run or evaluator is not None))
-        else 0
-    )
-    has_verified = any(e.phase == "verification" for e in evals)
-    already_doe = sum(1 for e in evals if e.phase == "doe_lhs")
-    total_optim_slots = cfg.max_sims - reserve_verify
-    if cfg.active_params and len(evals) < total_optim_slots:
-        remaining_after_screen = total_optim_slots - len(evals) + already_doe
-        target_doe = min(
-            max(len(cfg.active_params), 3),
-            max(1, remaining_after_screen - 2),
+        preopt_cfg = dataclasses.replace(cfg, screen_cross_sections=(best_cs,))
+        if analytic_preopt_box[0] is not None:
+            preopt_res = analytic_preopt_box[0]
+        else:
+            if cfg.use_openrocket_sim and not cfg.dry_run:
+                preopt_res = run_openrocket_preopt(
+                    src_ork,
+                    sim_rocket,
+                    target_fin,
+                    parent_comp,
+                    design_bounds,
+                    lambda c: _check_feasibility(c)[1],
+                    preopt_cfg,
+                    cg_x_m,
+                    cg_source,
+                )
+            else:
+                preopt_res = find_analytic_optimal_candidate(
+                    sim_rocket,
+                    target_fin,
+                    target_ids,
+                    design_bounds,
+                    lambda c: _check_feasibility(c)[1],
+                    preopt_cfg,
+                )
+            analytic_preopt_box[0] = preopt_res
+
+        proxy_cand = preopt_res.best_candidate
+        if proxy_cand.cross_section != best_cs:
+            proxy_cand = dataclasses.replace(proxy_cand, cross_section=best_cs)
+        proxy_mut, proxy_stab = _check_feasibility(proxy_cand)
+        proxy_fin_m = (
+            proxy_mut.stages[target_ids[0]].components[target_ids[1]].fins[target_ids[2]]
         )
-        need_doe = max(0, min(target_doe - already_doe, total_optim_slots - len(evals)))
-        if need_doe > 0:
-            existing_cs_vecs = [
-                e.candidate.to_vector(cfg.active_params)
+        proxy_cd_an, proxy_fins_an = estimate_analytic_drag(proxy_mut, proxy_fin_m, cfg)
+
+        if not any(e.phase == "analytic_proxy" for e in evals):
+            proxy_ev = SimEvaluation(
+                sim_index=len(evals) + 1,
+                phase="analytic_proxy",
+                candidate=proxy_cand,
+                stability=proxy_stab,
+                cd_total=proxy_cd_an,
+                cd_fins=proxy_fins_an,
+                run_dir=str(out_dir / "sim_02_analytic_proxy"),
+                is_dry_run=True,
+            )
+            evals.append(proxy_ev)
+            if eval_callback is not None:
+                eval_callback(list(evals))
+
+        if fluent_line_callback is not None:
+            with contextlib.suppress(Exception):
+                fluent_line_callback(
+                    f"[PRE-OPT] {preopt_res.engine}: Cd {preopt_res.baseline_cd:.5f} -> "
+                    f"{preopt_res.best_cd:.5f} ({preopt_res.evaluations} evals, "
+                    f"{preopt_res.elapsed_sec:.2f}s) | Applying "
+                    f"cr={proxy_cand.root_chord*1000:.1f} "
+                    f"ct={proxy_cand.tip_chord*1000:.1f} span={proxy_cand.span*1000:.1f}mm "
+                    f"swp={proxy_cand.sweep_angle_deg:.1f}deg t={proxy_cand.thickness*1000:.2f}mm"
+                )
+
+        existing_cfd = next((e for e in evals if e.phase == "analytic_cfd"), None)
+        if not cfg.dry_run or evaluator is not None:
+            if existing_cfd is None:
+                cfd_ev = _run_one(
+                    "analytic_cfd",
+                    proxy_cand,
+                    high_fidelity=False,
+                )
+            else:
+                cfd_ev = existing_cfd
+            verification_eval = cfd_ev
+            best_overall = cfd_ev
+        else:
+            verification_eval = None
+            best_overall = evals[-1]
+        baseline_eval = evals[0]
+    else:
+        # Phase 1: Baseline + cross-section screening (fixed planform)
+        if not evals:
+            _run_one("baseline", base_candidate)
+
+        tested_cs = {ev.candidate.cross_section for ev in evals}
+        for cs in cfg.screen_cross_sections:
+            if len(evals) >= cfg.max_sims:
+                break
+            if cs not in tested_cs:
+                screen_cand = FinCandidate(
+                    cross_section=cs,
+                    root_chord=base_candidate.root_chord,
+                    tip_chord=base_candidate.tip_chord,
+                    span=base_candidate.span,
+                    sweep_angle_deg=base_candidate.sweep_angle_deg,
+                    thickness=base_candidate.thickness,
+                )
+                _run_one("cross_section_screen", screen_cand)
+                tested_cs.add(cs)
+
+        screen_pool = [
+            e for e in evals if e.phase in {"baseline", "cross_section_screen"} and not e.diverged
+        ] or [e for e in evals if e.phase in {"baseline", "cross_section_screen"}]
+        feas_screen = [e for e in screen_pool if e.stability.feasible]
+        best_cs = min(feas_screen or screen_pool, key=lambda e: e.cd_total).candidate.cross_section
+
+        cs_template = FinCandidate(
+            cross_section=best_cs,
+            root_chord=base_candidate.root_chord,
+            tip_chord=base_candidate.tip_chord,
+            span=base_candidate.span,
+            sweep_angle_deg=base_candidate.sweep_angle_deg,
+            thickness=base_candidate.thickness,
+        )
+
+        can_verify = cfg.verify_final and cfg.max_sims >= 8
+        has_eval = not cfg.dry_run or evaluator is not None
+        reserve_verify = 1 if (can_verify and has_eval) else 0
+        extra_verify_cs = (
+            tuple(cs for cs in cfg.verify_cross_sections if cs != best_cs)
+            if (has_eval and cfg.max_sims >= 5)
+            else ()
+        )
+        already_vp = {e.candidate.cross_section for e in evals if e.phase == "verify_profile"}
+        pending_vp_slots = sum(1 for cs in extra_verify_cs if cs not in already_vp)
+        max_extra_slots = max(0, cfg.max_sims - 3 - reserve_verify)
+        reserve_total = reserve_verify + min(pending_vp_slots, max_extra_slots)
+        has_verified = any(e.phase == "verification" for e in evals)
+        already_doe = sum(1 for e in evals if e.phase == "doe_lhs")
+        total_optim_slots = cfg.max_sims - reserve_total
+        if (
+            cfg.use_analytic_preopt
+            and cfg.active_params
+            and len(evals) < total_optim_slots
+            and already_doe == 0
+            and analytic_preopt_box[0] is None
+        ):
+            if progress_callback is not None:
+                progress_callback(
+                    "Running OpenRocket / analytical pre-search to seed Sim 2...", 0.12
+                )
+            preopt_cfg = dataclasses.replace(cfg, screen_cross_sections=(best_cs,))
+            if cfg.use_openrocket_sim and not cfg.dry_run:
+                preopt_res = run_openrocket_preopt(
+                    src_ork,
+                    sim_rocket,
+                    target_fin,
+                    parent_comp,
+                    design_bounds,
+                    lambda c: _check_feasibility(c)[1],
+                    preopt_cfg,
+                    cg_x_m,
+                    cg_source,
+                )
+            else:
+                preopt_res = find_analytic_optimal_candidate(
+                    sim_rocket,
+                    target_fin,
+                    target_ids,
+                    design_bounds,
+                    lambda c: _check_feasibility(c)[1],
+                    preopt_cfg,
+                )
+            analytic_preopt_box[0] = preopt_res
+            if fluent_line_callback is not None:
+                pc = preopt_res.best_candidate
+                with contextlib.suppress(Exception):
+                    fluent_line_callback(
+                        f"[PRE-OPT] {preopt_res.engine}: Cd {preopt_res.baseline_cd:.5f} -> "
+                        f"{preopt_res.best_cd:.5f} ({preopt_res.evaluations} evals, "
+                        f"{preopt_res.elapsed_sec:.2f}s) | Seed cr={pc.root_chord*1000:.1f} "
+                        f"ct={pc.tip_chord*1000:.1f} span={pc.span*1000:.1f}mm "
+                        f"swp={pc.sweep_angle_deg:.1f}deg t={pc.thickness*1000:.2f}mm"
+                    )
+        if cfg.active_params and len(evals) < total_optim_slots:
+            remaining_after_screen = total_optim_slots - len(evals) + already_doe
+            target_doe = min(
+                max(len(cfg.active_params), 3),
+                max(1, remaining_after_screen - 2),
+            )
+            need_doe = max(0, min(target_doe - already_doe, total_optim_slots - len(evals)))
+            if need_doe > 0:
+                existing_cs_vecs = [
+                    e.candidate.to_vector(cfg.active_params)
+                    for e in evals
+                    if e.candidate.cross_section == best_cs
+                ]
+                doe_cands: list[FinCandidate] = []
+                if already_doe == 0 and analytic_preopt_box[0] is not None:
+                    seed_cand = analytic_preopt_box[0].best_candidate
+                    if seed_cand.cross_section != best_cs:
+                        seed_cand = FinCandidate(
+                            cross_section=best_cs,
+                            root_chord=seed_cand.root_chord,
+                            tip_chord=seed_cand.tip_chord,
+                            span=seed_cand.span,
+                            sweep_angle_deg=seed_cand.sweep_angle_deg,
+                            thickness=seed_cand.thickness,
+                        )
+                    seed_vec = seed_cand.to_vector(cfg.active_params)
+                    is_distinct = all(
+                        sum((a - b) ** 2 for a, b in zip(seed_vec, ev_v, strict=True)) > 1e-10
+                        for ev_v in existing_cs_vecs
+                    )
+                    if is_distinct and _check_feasibility(seed_cand)[1].feasible:
+                        doe_cands.append(seed_cand)
+                        existing_cs_vecs.append(seed_vec)
+                rem_doe = max(0, need_doe - len(doe_cands))
+                if rem_doe > 0:
+                    doe_cands.extend(
+                        sample_feasible_lhs(
+                            bounds=design_bounds,
+                            active_params=cfg.active_params,
+                            template_candidate=cs_template,
+                            feasibility_fn=lambda c: _check_feasibility(c)[1],
+                            n_samples=rem_doe,
+                            existing_vectors=existing_cs_vecs,
+                            seed=cfg.seed,
+                        )
+                    )
+                for cand in doe_cands:
+                    if len(evals) >= total_optim_slots:
+                        break
+                    _run_one("doe_lhs", cand)
+
+        # Phase 3: Sequential Bayesian Optimization (GP + Expected Improvement)
+        while cfg.active_params and len(evals) < total_optim_slots:
+            train_evals = [
+                e
                 for e in evals
                 if e.candidate.cross_section == best_cs
+                and e.phase != "verification"
+                and not e.diverged
             ]
-            doe_cands = sample_feasible_lhs(
+            if len(train_evals) < 2:
+                train_evals = [e for e in evals if not e.diverged and e.phase != "verification"]
+            if len(train_evals) < 2:
+                train_evals = [e for e in evals if not e.diverged] or list(evals)
+            x_train = [e.candidate.to_vector(cfg.active_params) for e in train_evals]
+            y_train = [e.cd_total for e in train_evals]
+            feas_train = [e.cd_total for e in train_evals if e.stability.feasible]
+            y_best_local = min(feas_train) if feas_train else min(y_train)
+
+            gp = GaussianProcessSurrogate(design_bounds, cfg.active_params)
+            gp.fit(x_train, y_train)
+            is_last_bo = (len(evals) + 1) == total_optim_slots and reserve_verify == 0
+            next_cand = propose_next_bo_candidate(
+                gp=gp,
                 bounds=design_bounds,
                 active_params=cfg.active_params,
                 template_candidate=cs_template,
                 feasibility_fn=lambda c: _check_feasibility(c)[1],
-                n_samples=need_doe,
-                existing_vectors=existing_cs_vecs,
-                seed=cfg.seed,
+                evaluated_vectors=[e.candidate.to_vector(cfg.active_params) for e in evals],
+                y_best=y_best_local,
+                seed=cfg.seed + len(evals),
+                exploit_only=is_last_bo,
+                min_static_margin_cal=cfg.min_static_margin_cal,
+                min_flutter_sf=cfg.min_flutter_sf,
             )
-            for cand in doe_cands:
-                if len(evals) >= total_optim_slots:
-                    break
-                _run_one("doe_lhs", cand)
+            _run_one("bayesian_ei", next_cand)
 
-    # Phase 3: Sequential Bayesian Optimization (GP + Expected Improvement)
-    while cfg.active_params and len(evals) < total_optim_slots:
-        train_evals = [
+        feasible_all = [
             e
             for e in evals
-            if e.candidate.cross_section == best_cs
-            and e.phase != "verification"
+            if e.stability.feasible
+            and e.phase not in {"verification", "verify_profile"}
             and not e.diverged
         ]
-        if len(train_evals) < 2:
-            train_evals = [e for e in evals if not e.diverged and e.phase != "verification"]
-        if len(train_evals) < 2:
-            train_evals = [e for e in evals if not e.diverged] or list(evals)
-        x_train = [e.candidate.to_vector(cfg.active_params) for e in train_evals]
-        y_train = [e.cd_total for e in train_evals]
-        y_best_local = min(y_train)
-
-        gp = GaussianProcessSurrogate(design_bounds, cfg.active_params)
-        gp.fit(x_train, y_train)
-        is_last_bo = (len(evals) + 1) == total_optim_slots and reserve_verify == 0
-        next_cand = propose_next_bo_candidate(
-            gp=gp,
-            bounds=design_bounds,
-            active_params=cfg.active_params,
-            template_candidate=cs_template,
-            feasibility_fn=lambda c: _check_feasibility(c)[1],
-            evaluated_vectors=[e.candidate.to_vector(cfg.active_params) for e in evals],
-            y_best=y_best_local,
-            seed=cfg.seed + len(evals),
-            exploit_only=is_last_bo,
-        )
-        _run_one("bayesian_ei", next_cand)
-
-    feasible_all = [
-        e
-        for e in evals
-        if e.stability.feasible and e.phase != "verification" and not e.diverged
-    ]
-    valid_pre_verify = [e for e in evals if e.phase != "verification" and not e.diverged]
-    best_pre_verify = min(feasible_all or valid_pre_verify or evals, key=lambda e: e.cd_total)
-
-    verification_eval: SimEvaluation | None = next(
-        (e for e in evals if e.phase == "verification"), None
-    )
-    if reserve_verify == 1 and not has_verified and len(evals) < cfg.max_sims:
-        verification_eval = _run_one(
-            "verification",
-            best_pre_verify.candidate,
-            high_fidelity=True,
+        valid_pre_verify = [
+            e for e in evals if e.phase not in {"verification", "verify_profile"} and not e.diverged
+        ]
+        best_pre_verify = min(
+            feasible_all or valid_pre_verify or evals, key=lambda e: e.cd_total
         )
 
-    if (
-        verification_eval is not None
-        and verification_eval.stability.feasible
-        and not verification_eval.diverged
-    ):
-        best_overall = verification_eval
-    else:
-        final_feasible = [e for e in evals if e.stability.feasible and not e.diverged]
-        final_valid = [e for e in evals if not e.diverged]
-        best_overall = min(final_feasible or final_valid or evals, key=lambda e: e.cd_total)
-    baseline_eval = evals[0]
+        verification_eval = next(
+            (e for e in evals if e.phase == "verification"), None
+        )
+        if reserve_verify == 1 and not has_verified and len(evals) < cfg.max_sims:
+            verification_eval = _run_one(
+                "verification",
+                best_pre_verify.candidate,
+                high_fidelity=True,
+            )
+
+        verify_profile_evals: list[SimEvaluation] = [
+            e for e in evals if e.phase == "verify_profile" and not e.diverged
+        ]
+        done_vp_cs = {e.candidate.cross_section for e in evals if e.phase == "verify_profile"}
+        for vcs in extra_verify_cs:
+            if vcs in done_vp_cs or len(evals) >= cfg.max_sims:
+                continue
+            vp_cand = dataclasses.replace(best_pre_verify.candidate, cross_section=vcs)
+            vp_ev = _run_one("verify_profile", vp_cand, high_fidelity=True)
+            if not vp_ev.diverged:
+                verify_profile_evals.append(vp_ev)
+
+        verified_pool = [
+            e
+            for e in (verification_eval, *verify_profile_evals)
+            if e is not None and e.stability.feasible and not e.diverged
+        ]
+        if verified_pool:
+            best_overall = min(verified_pool, key=lambda e: e.cd_total)
+        else:
+            final_feasible = [e for e in evals if e.stability.feasible and not e.diverged]
+            final_valid = [e for e in evals if not e.diverged]
+            best_overall = min(final_feasible or final_valid or evals, key=lambda e: e.cd_total)
+        baseline_eval = evals[0]
+
+    coupled_sm_cal: float | None = None
+    if full_rocket.is_multistage and cfg.stage_selection.strip().lower() not in {"", "all"}:
+        full_mut = apply_candidate_to_rocket(full_rocket, full_target_ids, best_overall.candidate)
+        full_cg_x, _ = estimate_cg_from_ork(src_ork, "all")
+        full_cp_x, _ = compute_barrowman_cp(full_mut)
+        coupled_sm_cal = (full_cp_x - full_cg_x) / max(full_rocket.max_diameter, 1e-6)
+        if coupled_sm_cal < cfg.min_static_margin_cal and fluent_line_callback is not None:
+            with contextlib.suppress(Exception):
+                fluent_line_callback(
+                    f"[WARN] Coupled full-stack static margin with optimized '{target_stage.name}' "
+                    f"fins is {coupled_sm_cal:.2f} cal (< {cfg.min_static_margin_cal:.2f} cal). "
+                    "Verify loaded booster CG or resize booster span."
+                )
 
     optimized_ork = out_dir / f"{stem}_optimized.ork"
     write_modified_ork(src_ork, optimized_ork, full_target_ids, best_overall.candidate)
@@ -1104,7 +1615,22 @@ def run_fin_optimization(
         best_step_path=best_step_path,
         locked_mesh=locked_mesh_box[0],
         config_signature=config_signature,
+        analytic_preopt=analytic_preopt_box[0],
+        best_override=best_overall,
+        coupled_full_stack_sm_cal=coupled_sm_cal,
     )
+    if not cfg.dry_run:
+        try:
+            from ..ansys.report_pdf import (
+                generate_all_runs_pdf_report,
+                generate_run_pdf_report,
+            )
+
+            generate_run_pdf_report(out_dir)
+            if out_dir.parent.is_dir():
+                generate_all_runs_pdf_report(out_dir.parent)
+        except Exception:
+            pass
     if progress_callback is not None:
         progress_callback("Fin optimization complete.", 1.0)
 
@@ -1128,4 +1654,6 @@ def run_fin_optimization(
         cd_plot_path=cd_plot_path,
         cfd_images_dir=cfd_images_dir if cfd_images_dir.exists() else None,
         locked_mesh=locked_mesh_box[0],
+        analytic_preopt=analytic_preopt_box[0],
+        coupled_full_stack_sm_cal=coupled_sm_cal,
     )

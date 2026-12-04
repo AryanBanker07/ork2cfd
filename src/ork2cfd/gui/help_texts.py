@@ -229,8 +229,10 @@ HELP_TEXTS: dict[str, HelpEntry] = {
             "• symmetry_sector: 1/N_fins sector (360°/N_fins, e.g. 90° quadrant = 4 sectors for "
             "4 fins per stage). Keeps 1 complete fin per stage intact and cuts through open air.\n"
             "• symmetry_half_sector: Minimal 1/(2×N_fins) mirror wedge (180°/N_fins, e.g. "
-            "45° = 8 wedges for 4 fins), slicing along a fin centerplane. Valid ONLY for α = 0° "
-            "and aligned zero-cant fins.\n"
+            "45° = 8 wedges for 4 fins), slicing directly along a fin midplane (θ = 0°) and "
+            "the diagonal inter-fin meridian (θ = 45°). Halves cell count again vs 90° and "
+            "resolves fin wakes and inter-stage shock/wake interactions directly. Valid ONLY for "
+            "α = 0° and aligned zero-cant fins.\n"
             "• axisymmetric_2d: Planar X–Y (y ≥ 0) fluid face without 3D fins.\n"
             "• oml_only: Exports only the closed rocket solid (build your own wind tunnel)."
         ),
@@ -405,6 +407,16 @@ HELP_TEXTS: dict[str, HelpEntry] = {
             "and per-component breakdown directly inside the GUI."
         ),
     ),
+    "deliv_sweep_videos": HelpEntry(
+        title="Auto-Generate Axial Sweep Videos (Vel / Pressure / Density)",
+        body=(
+            "When enabled alongside Auto-Run Fluent (or clicked on demand from the "
+            "CFD Post-Processing tab), ork2cfd launches ANSYS CFD-Post in batch mode to "
+            "sweep a circular YZ plane smoothly across 270 frames (9 s at 30 fps) along "
+            "the full rocket + wake for Velocity, Static Pressure, and Density and encodes "
+            "MP4 videos."
+        ),
+    ),
     "sec_cfd_results": HelpEntry(
         title="CFD Drag (Cd) Results & Direct Visualization Launchers",
         body=(
@@ -423,14 +435,15 @@ HELP_TEXTS: dict[str, HelpEntry] = {
     "sec_fin_opt": HelpEntry(
         title="Fin Shape Optimization (Bayesian GP-EI)",
         body=(
-            "Optimizes the target stage's fin planform (root_chord, tip_chord, span, and "
-            "sweep_angle_deg) to minimize whole-stage/whole-rocket total drag coefficient (Cd) "
-            "under strict simulation budgets:\n\n"
+            "Optimizes the target stage's fin shape (root_chord, tip_chord, span, "
+            "sweep_angle_deg, and thickness) to minimize whole-stage/whole-rocket total drag "
+            "coefficient (Cd) under strict simulation budgets:\n\n"
             "• Whole-Vehicle Cd: Always optimizes and reports total vehicle/stage Cd (nosecone, "
             "body tubes, boattail, all fins, and base) rather than isolated fin Cd alone.\n"
             "• Divergence & RAM Guards: Automatically filters diverged runs and keeps final "
             "verification within your allotted RAM cell budget.\n"
-            "• Fixed Geometry Rules: Keeps the .ork fin cross-section and thickness locked.\n"
+            "• Lockable Parameters: Keep the .ork cross-section or any fin dimension (such as "
+            "fin thickness or chord) fixed whenever stock hardware/airframe sizing requires it.\n"
             "• Algorithm: Feasible maximin LHS DoE followed by ARD Matérn-5/2 GP + Expected "
             "Improvement (GP-EI) infill."
         ),
@@ -470,22 +483,61 @@ HELP_TEXTS: dict[str, HelpEntry] = {
     "opt_min_flutter_fos": HelpEntry(
         title="Minimum Fin Flutter Factor of Safety (FOS)",
         body=(
-            "Requires every proposed fin design to exceed V_f >= FOS × V_flight under the "
-            "NACA TN 4197 / Martin fin torsional flutter boundary equation:\n\n"
-            "V_f = a * sqrt(G / [1.337 * AR^3 * P * (λ + 1) / (2 * (AR + 2) * (t / c_r)^3)])\n\n"
+            "Requires every proposed fin design to satisfy V_f >= FOS × V_flight under the "
+            "updated NACA TN 4197 / Bennett (Peak of Flight #615 & #617) fin flutter equation:\n\n"
+            "V_f = a * sqrt(G_E / [(Y * A^3 / ((t/c_r)^3 * (A + 2))) * ((λ + 1)/2) * (P/P_o)])\n"
+            "Y   = 24 * ε * k * P_o / π    (k = 1.4, P_o = 101.325 kPa)\n\n"
+            "• Replaces the older PoF #291 '1.337 / 2' form that overestimated V_f by √2.\n"
             "• Default FOS = 2.0 (recommended composite rocketry safety factor).\n"
             "• Set to 0 to disable the flutter constraint check."
         ),
     ),
     "opt_shear_modulus": HelpEntry(
-        title="Fin Material Shear Modulus G (GPa)",
+        title="Fin Material Shear Modulus G_E (GPa)",
         body=(
-            "Effective torsional shear modulus G in GPa used in the NACA TN 4197 "
-            "fin flutter velocity calculation:\n\n"
+            "Effective torsional shear modulus G_E in GPa used in the updated NACA TN 4197 / "
+            "Bennett (PoF #615) fin flutter velocity calculation:\n\n"
             "• Birch plywood: ~0.6–0.9 GPa\n"
-            "• G10 / FR4 fiberglass: ~4.0–5.0 GPa\n"
-            "• Woven carbon fiber / G10 composite: ~12–20 GPa (default 15.0 GPa)\n"
-            "• 6061 Aluminum alloy: ~26.0 GPa"
+            "• G10 / FR4 fiberglass: ~4.0–5.3 GPa\n"
+            "• Quasi-isotropic carbon fiber: ~8.0 GPa\n"
+            "• Woven carbon fiber composite (≥ 50% plies at ±45°): ~12–15+ GPa (default 15.0 GPa)\n"
+            "• 6061 Aluminum alloy: ~26.0 GPa\n\n"
+            "Tip: Laying ≥ 50% of carbon plies at ±45° is critical for torsional shear rigidity "
+            "G_E; beveling thick supersonic fins should retain a 50–60% flat central plateau to "
+            "preserve flat-plate torsional stiffness."
+        ),
+    ),
+    "opt_flutter_epsilon_mode": HelpEntry(
+        title="Fin Flutter Centroid Offset Mode (ε)",
+        body=(
+            "Selects how the chordwise center-of-mass offset ε is computed in "
+            "Y = 24 * ε * k * P_o / π:\n\n"
+            "• Swept Centroid (Default — Bennett PoF #615 / #617): Computes the exact "
+            "trapezoidal fin centroid C_x = [c_r² + c_r·c_t + c_t² + m·(c_r + 2·c_t)] / "
+            "[3·(c_r + c_t)] and sets ε = C_x / c_r - 0.25. Automatically reduces to ε = 0.25 "
+            "for symmetric fins while accurately penalizing highly swept fins whose mass sits "
+            "far aft of the quarter-chord.\n"
+            "• Symmetric (Fixed ε = 0.25): Fixes ε = 0.25 (Y = 270.92 kPa / 39.3 psi), removing "
+            "the old √2 Peak of Flight #291 overestimation without the swept-planform penalty."
+        ),
+    ),
+    "opt_max_taper_ratio": HelpEntry(
+        title="Max Taper Ratio (λ = c_t / c_r)",
+        body=(
+            "Enforces c_t / c_r ≤ λ_max across all optimized fin candidates (default 1.00; "
+            "e.g. set 0.50 to cap tip chord at half root chord).\n\n"
+            "• Preventing λ → 1.0 avoids rectangular/parallelogram fin tips whose swept centroid "
+            "shifts far aft of the root chord and sharply inflates flutter ε = C_x / c_r - 0.25."
+        ),
+    ),
+    "opt_max_overhang": HelpEntry(
+        title="Max Aft Overhang Limit (m + c_t − c_r, mm)",
+        body=(
+            "Optional hard upper bound (in mm) on how far the fin tip trailing edge may extend "
+            "aft of the root trailing edge (m + c_t − c_r).\n\n"
+            "• Leave blank for unconstrained aft overhang.\n"
+            "• Set e.g. 0.0 to keep tips forward of a conical boattail shoulder or 10.0 to keep "
+            "upper-stage fin tips clear of an interstage coupler ring."
         ),
     ),
     "opt_verify_final": HelpEntry(
@@ -493,8 +545,8 @@ HELP_TEXTS: dict[str, HelpEntry] = {
         body=(
             "When enabled (and Max Sims ≥ 8 in live Fluent mode), reserves the final "
             "simulation slot to re-simulate the winning lowest-drag fin geometry on a "
-            "finer verification mesh (Standard preset / y+ = 1.0 or one refinement step "
-            "finer than the locked baseline mesh)."
+            "finer verification mesh (Standard preset / y+ = 30.0 or one refinement step "
+            "finer than the locked baseline mesh, preserving clean prism layers)."
         ),
     ),
     "opt_dry_run": HelpEntry(
@@ -512,16 +564,52 @@ HELP_TEXTS: dict[str, HelpEntry] = {
         body=(
             "Choose which fin shape parameters Bayesian GP-EI optimization may vary and "
             "which stay fixed at their baseline .ork dimensions:\n\n"
-            "• Continuous Planform Variables: Root Chord, Tip Chord, Span (Height), and "
-            "LE Sweep Angle — unchecking any box locks that dimension strictly to the "
-            "baseline .ork value across all simulations.\n"
+            "• Continuous Planform & Sizing Variables: Root Chord, Tip Chord, Span (Height), "
+            "LE Sweep Angle, and Fin Thickness — unchecking any box locks that dimension strictly "
+            "to its baseline .ork value across all simulations.\n"
+            "• Thickness Trade-Off: Thinner fins reduce transonic wave/profile drag while thicker "
+            "fins stiffen the fin to satisfy the NACA TN 4197 flutter margin.\n"
             "• Cross-Section: When checked, screens Airfoil, Double-Wedge, and Rounded "
             "profiles against baseline before optimizing geometry; when unchecked, keeps "
-            "the .ork cross-section fixed.\n"
-            "• Fin Thickness always remains locked for structural consistency.\n\n"
-            "Tip: Optimizing fewer active variables converges tighter within small "
-            "simulation budgets (e.g., locking Root Chord or Span when bay length or "
-            "rail clearance is fixed)."
+            "the .ork cross-section fixed.\n\n"
+            "Tip: Uncheck Fin Thickness (or pass `--lock-params thickness`) if you are cutting "
+            "fins from fixed-thickness stock plate."
+        ),
+    ),
+    "opt_bounds": HelpEntry(
+        title="Manual Fin Parameter Bounds (Min / Max)",
+        body=(
+            "Optional manual lower and upper design bounds applied before LHS DoE, analytical "
+            "pre-search, and Bayesian GP-EI optimization:\n\n"
+            "• Automatically populated from the loaded .ork baseline geometry and flutter "
+            "safety margin whenever you load a rocket or switch Target Fin Stage.\n"
+            "• Edit any Min or Max box (mm for chords/span/thickness, degrees for LE sweep) to "
+            "constrain manufacturing, airframe overhang, or aerodynamic limits.\n"
+            "• Leave blank or click 'Reset Auto' to restore automatic .ork-derived bounds."
+        ),
+    ),
+    "opt_preopt": HelpEntry(
+        title="Pre-CFD OpenRocket / Analytical Pre-Search",
+        body=(
+            "Before spending ANSYS Fluent runs, searches the feasible design space across all "
+            "active variables using OpenRocket's own headless BarrowmanCalculator (via installed "
+            "OpenRocket JAR + JPype) or, when unavailable/dry-run, the built-in multi-variable "
+            "analytical drag surrogate:\n\n"
+            "• Runs constrained Latin Hypercube sampling + multi-start Nelder-Mead polishing.\n"
+            "• Seeds Simulation #2 with the strongest analytically feasible fin geometry while "
+            "still preserving space-filling LHS coverage for CFD Bayesian optimization."
+        ),
+    ),
+    "opt_analytic_only_cfd": HelpEntry(
+        title="Analytic Proxy Only → Apply Settings & Run 1 CFD",
+        body=(
+            "Runs ONLY the fast OpenRocket / analytical drag proxy across all active fin "
+            "parameters and bounds, applies the winning lowest-drag fin geometry to your "
+            "rocket (.ork), and immediately executes 1 live ANSYS Fluent CFD solve on that "
+            "optimized design using your Section 2 flight, y+, and mesh settings.\n\n"
+            "• Skips the multi-simulation Bayesian GP-EI loop completely.\n"
+            "• Ideal when you want a fast analytically optimized fin validated with a single "
+            "CFD run and full post-processing plots."
         ),
     ),
     "sec_next_steps": HelpEntry(

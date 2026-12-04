@@ -163,3 +163,49 @@ def test_parse_truncated_zip_gzip_raises_and_flipped_nosecone(tmp_path: Path) ->
     assert tail.radius_at_local_x(0.0) == pytest.approx(0.04)
     assert tail.radius_at_local_x(0.10) > 0.015
     assert tail.radius_at_local_x(0.20) == pytest.approx(0.0)
+
+
+def test_wave3_parser_zip_bom_sweepangle_explicit_zero_and_stage_errors(tmp_path: Path) -> None:
+    import io
+    import zipfile
+
+    # 1. Explicit aftradius=0.0 on stage-1 transition stays 0.0 despite stage-2,
+    #    <sweepangle> computes sweep_length, ZIP skips __MACOSX/dirs, and BOM is stripped
+    xml = (
+        '\ufeff<?xml version="1.0" encoding="utf-8"?>\n'
+        '<openrocket version="1.9"><rocket><name>Wave3Rkt</name><subcomponents>\n'
+        "<stage><name>Sustainer</name><subcomponents>\n"
+        "  <nosecone><name>Nose</name><length>0.30</length><shape>conical</shape>"
+        "    <aftradius>0.05</aftradius></nosecone>\n"
+        "  <transition><name>Tail</name><length>0.10</length><shape>conical</shape>"
+        "    <foreradius>0.05</foreradius><aftradius>0.0</aftradius></transition>\n"
+        "</subcomponents></stage>\n"
+        "<stage><name>Booster</name><subcomponents>\n"
+        "  <bodytube><name>Tube2</name><length>0.40</length><radius>0.06</radius>\n"
+        "    <subcomponents><trapezoidfinset><name>AngleFins</name><fincount>4.0</fincount>"
+        "      <rootchord>0.2</rootchord><tipchord>0.1</tipchord><height>0.1</height>"
+        "      <sweepangle>45.0</sweepangle><thickness>0.003</thickness>"
+        "    </trapezoidfinset></subcomponents></bodytube>\n"
+        "</subcomponents></stage>\n"
+        "</subcomponents></rocket></openrocket>\n"
+    )
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("preview/", "")
+        zf.writestr("__MACOSX/._rocket.ork", b"binaryjunk")
+        zf.writestr("nested/rocket.ork", xml.encode("utf-8"))
+    zp = tmp_path / "wrapped.ork"
+    zp.write_bytes(zbuf.getvalue())
+
+    rkt = parse_ork_file(zp)
+    assert rkt.stages[0].components[1].aft_radius == pytest.approx(0.0)
+    fin = rkt.all_fins[0]
+    assert fin.fin_count == 4
+    assert fin.sweep_length == pytest.approx(0.10, abs=1e-6)
+
+    # 2. Single-stage rocket must reject unknown stage names instead of silently returning all
+    single = parse_ork_file(
+        tmp_path / "flipped_tail.ork"
+    ) if (tmp_path / "flipped_tail.ork").exists() else rkt.select_stages("stage_1")
+    with pytest.raises(ValueError):
+        single.resolve_stage_indices("nonexistent_stage")

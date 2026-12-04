@@ -33,7 +33,29 @@ _MILESTONE_TOKENS = (
     "converged",
     "convergence",
     "Error:",
+    "Fatal",
+    "Traceback",
+    "mpt_accept",
+    "Divergence",
+    "floating point",
 )
+
+_MPI_ERROR_TOKENS = (
+    "mpt_accept",
+    "mpiexec",
+    "hydra",
+    "hyd_sock",
+    "disconnected",
+    "ended abnormally",
+    "connection timed out",
+    "cortex",
+)
+
+
+def _is_mpi_error(message: str) -> bool:
+    """Return True if an ANSYS Fluent error message indicates an MPI/transport failure."""
+    low = message.lower()
+    return any(tok in low for tok in _MPI_ERROR_TOKENS)
 
 
 def launch_fluent_run(
@@ -56,12 +78,18 @@ def launch_fluent_run(
         has_pyfluent = importlib.util.find_spec("ansys.fluent.core") is not None
     except ModuleNotFoundError:
         has_pyfluent = False
+    env = os.environ.copy()
+    env["ORK2CFD_CORES"] = str(resolved_cores)
+    if show_gui:
+        env["ORK2CFD_KEEP_GUI"] = "1"
+
     if has_pyfluent and run_py.exists():
         code = f"import run_fluent; run_fluent.run_cfd(show_gui={show_gui!r})"
         try:
             return subprocess.Popen(
                 [sys.executable, "-c", code],
                 cwd=str(output_dir),
+                env=env,
             )
         except OSError as exc:
             raise AnsysError(f"Failed to launch PyFluent runner: {exc}") from exc
@@ -80,12 +108,12 @@ def launch_fluent_run(
     if not show_gui:
         cmd.append("-g")
     if run_py.exists():
-        cmd.extend(["-py", "-i", str(run_py)])
+        cmd.extend(["-py", "-i", run_py.name])
     elif meshing_jou.exists():
-        cmd.extend(["-i", str(meshing_jou)])
+        cmd.extend(["-i", meshing_jou.name])
 
     try:
-        return subprocess.Popen(cmd, cwd=str(output_dir))
+        return subprocess.Popen(cmd, cwd=str(output_dir), env=env)
     except OSError as exc:
         raise AnsysError(f"Failed to launch fluent.exe: {exc}") from exc
 
@@ -124,7 +152,10 @@ def find_solved_files(output_dir: Path) -> tuple[Path | None, Path | None, list[
         data_path = datas[0] if datas else None
 
     contour_pngs = sorted(
-        list(output_dir.glob("*_mach.png")) + list(output_dir.glob("*_pressure.png"))
+        list(output_dir.glob("*_post_sheet.png"))
+        + list(output_dir.glob("*_mach.png"))
+        + list(output_dir.glob("*_pressure.png"))
+        + list(output_dir.glob("*_velocity_streamlines.png"))
     )
     return case_path, data_path, contour_pngs
 
@@ -170,8 +201,12 @@ def parse_cfd_results(output_dir: Path) -> CfdSolveResult | None:
                 )
                 c_file = _resolve_optional(out_dir, raw_run.get("case_file")) or default_case
                 d_file = _resolve_optional(out_dir, raw_run.get("data_file")) or default_data
-                m_png = _resolve_optional(out_dir, raw_run.get("mach_contour_png"))
-                p_png = _resolve_optional(out_dir, raw_run.get("pressure_contour_png"))
+                m_png = _resolve_optional(out_dir, raw_run.get("mach_contour_png")) or next(
+                    (p for p in default_pngs if p.name.endswith("_mach.png")), None
+                )
+                p_png = _resolve_optional(out_dir, raw_run.get("pressure_contour_png")) or next(
+                    (p for p in default_pngs if p.name.endswith("_pressure.png")), None
+                )
                 yplus_raw = raw_run.get("wall_yplus_avg")
                 runs.append(
                     CfdMachPoint(
@@ -236,21 +271,38 @@ def parse_cfd_results(output_dir: Path) -> CfdSolveResult | None:
         return None
 
     s_ref = 0.0
+    sym_factor_csv = 1.0
     for man_p in sorted(out_dir.glob("*_manifest.json")):
         if man_p.name.endswith("_rocket_manifest.json"):
             continue
         try:
             man_data = json.loads(man_p.read_text(encoding="utf-8"))
-            if isinstance(man_data, dict) and "rocket_reference_area_m2" in man_data:
-                s_ref = float(man_data["rocket_reference_area_m2"])
+            if isinstance(man_data, dict):
+                if "rocket_reference_area_m2" in man_data:
+                    s_ref = float(man_data["rocket_reference_area_m2"])
+                dmode = str(man_data.get("domain_mode", ""))
+                sym_ord = int(man_data.get("rotational_symmetry_order", 1) or 1)
+                if dmode == "symmetry_half":
+                    sym_factor_csv = 2.0
+                elif dmode == "symmetry_sector" and sym_ord > 1:
+                    sym_factor_csv = float(sym_ord)
+                elif dmode == "symmetry_half_sector" and sym_ord > 1:
+                    sym_factor_csv = float(2 * sym_ord)
                 break
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             pass
 
+    def _safe_float(raw: object, default: float = 0.0) -> float:
+        try:
+            val = float(raw)  # type: ignore[arg-type]
+            return val if val == val else default
+        except (TypeError, ValueError):
+            return default
+
     first_row = next(iter(grouped.values()))[0]
     rocket_name = str(first_row.get("rocket", "rocket"))
-    altitude_m = float(first_row.get("altitude_m", 0.0) or 0.0)
-    aoa_deg = float(first_row.get("aoa_deg", 0.0) or 0.0)
+    altitude_m = _safe_float(first_row.get("altitude_m"), 0.0)
+    aoa_deg = _safe_float(first_row.get("aoa_deg"), 0.0)
 
     mach_png_fallback = next((p for p in default_pngs if p.name.endswith("_mach.png")), None)
     pres_png_fallback = next((p for p in default_pngs if p.name.endswith("_pressure.png")), None)
@@ -262,8 +314,8 @@ def parse_cfd_results(output_dir: Path) -> CfdSolveResult | None:
         tot_drag: float | None = None
         for r in rows:
             zname = str(r.get("zone", ""))
-            d_n = float(r.get("drag_force_n", 0.0) or 0.0)
-            cd_val = float(r.get("cd", 0.0) or 0.0)
+            d_n = _safe_float(r.get("drag_force_n"), 0.0)
+            cd_val = _safe_float(r.get("cd"), 0.0)
             if zname == "total":
                 tot_drag = d_n
                 tot_cd = cd_val
@@ -276,19 +328,31 @@ def parse_cfd_results(output_dir: Path) -> CfdSolveResult | None:
             tot_drag = sum(z.drag_force_n for z in zones_list)
 
         mach_tag_case = next(
-            (p for p in out_dir.glob(f"*_M{m_val:.2f}.cas.h5") if p.exists()),
+            (
+                p for p in out_dir.glob(f"*_M{m_val:.2f}.cas.h5")
+                if p.exists() and not p.name.startswith("_")
+            ),
             default_case,
         )
         mach_tag_data = next(
-            (p for p in out_dir.glob(f"*_M{m_val:.2f}.dat.h5") if p.exists()),
+            (
+                p for p in out_dir.glob(f"*_M{m_val:.2f}.dat.h5")
+                if p.exists() and not p.name.startswith("_")
+            ),
             default_data,
         )
         mach_tag_mpng = next(
-            (p for p in out_dir.glob(f"*_M{m_val:.2f}_mach.png") if p.exists()),
+            (
+                p for p in out_dir.glob(f"*_M{m_val:.2f}_mach.png")
+                if p.exists() and not p.name.startswith("_")
+            ),
             mach_png_fallback if len(grouped) == 1 else None,
         )
         mach_tag_ppng = next(
-            (p for p in out_dir.glob(f"*_M{m_val:.2f}_pressure.png") if p.exists()),
+            (
+                p for p in out_dir.glob(f"*_M{m_val:.2f}_pressure.png")
+                if p.exists() and not p.name.startswith("_")
+            ),
             pres_png_fallback if len(grouped) == 1 else None,
         )
         csv_runs.append(
@@ -311,7 +375,7 @@ def parse_cfd_results(output_dir: Path) -> CfdSolveResult | None:
         output_dir=out_dir,
         altitude_m=altitude_m,
         aoa_deg=aoa_deg,
-        sym_factor=1.0,
+        sym_factor=sym_factor_csv,
         s_ref_m2=s_ref,
         mesh_cells=None,
         min_orth_quality=None,
@@ -330,6 +394,8 @@ def run_fluent_solve_blocking(
     line_callback: Callable[[str], None] | None = None,
     mpi: str | None = None,
     mesh_scale: float | None = None,
+    allow_mpi_fallback: bool = True,
+    clear_convergence_report: bool = True,
 ) -> CfdSolveResult:
     """Run headless ANSYS Fluent natively via `-py -i run_fluent.py` and return Cd results."""
     resolved_cores = max(1, cores if cores is not None else default_fluent_cores())
@@ -362,9 +428,16 @@ def run_fluent_solve_blocking(
     if mesh_scale is not None:
         env["ORK2CFD_MESH_SCALE"] = f"{float(mesh_scale):.6f}"
 
-    for stale_name in ("cfd_summary.json", "aero_results.csv", "rocketpy_drag.csv"):
+    stale_fixed = ["cfd_summary.json", "aero_results.csv", "rocketpy_drag.csv"]
+    if clear_convergence_report:
+        stale_fixed.append("mesh_convergence.json")
+    for stale_name in stale_fixed:
         with contextlib.suppress(OSError):
             (out_dir / stale_name).unlink()
+    for pat in ("*_mach.png", "*_pressure.png"):
+        for stale_png in out_dir.glob(pat):
+            with contextlib.suppress(OSError):
+                stale_png.unlink()
 
     log_path = out_dir / "fluent_run.log"
     tail_lines: list[str] = []
@@ -373,6 +446,7 @@ def run_fluent_solve_blocking(
             cmd,
             cwd=str(out_dir),
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -382,30 +456,78 @@ def run_fluent_solve_blocking(
     except OSError as exc:
         raise AnsysError(f"Failed to start fluent.exe: {exc}") from exc
 
-    with log_path.open("w", encoding="utf-8", newline="\n", buffering=1) as log_file:
-        if proc.stdout is not None:
-            for line in proc.stdout:
-                log_file.write(line)
-                stripped = line.strip()
-                if stripped:
-                    tail_lines.append(stripped)
-                    if len(tail_lines) > 25:
-                        tail_lines.pop(0)
-                    if line_callback is not None:
-                        with contextlib.suppress(Exception):
-                            line_callback(stripped)
-                    if log_callback is not None and any(
-                        tok in stripped for tok in _MILESTONE_TOKENS
-                    ):
-                        with contextlib.suppress(Exception):
-                            log_callback(stripped)
-        rc = proc.wait()
+    try:
+        with log_path.open("w", encoding="utf-8", newline="\n", buffering=1) as log_file:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    log_file.write(line)
+                    stripped = line.strip()
+                    if stripped:
+                        tail_lines.append(stripped)
+                        if len(tail_lines) > 25:
+                            tail_lines.pop(0)
+                        if line_callback is not None:
+                            with contextlib.suppress(Exception):
+                                line_callback(stripped)
+                        if log_callback is not None and any(
+                            tok in stripped for tok in _MILESTONE_TOKENS
+                        ):
+                            with contextlib.suppress(Exception):
+                                log_callback(stripped)
+            rc = proc.wait()
+    except BaseException:
+        with contextlib.suppress(Exception):
+            if hasattr(proc, "poll") and proc.poll() is None and hasattr(proc, "terminate"):
+                proc.terminate()
+        raise
 
     if rc != 0:
         err_ctx = "\n".join(tail_lines[-8:])
+        if mpi is None and allow_mpi_fallback and _is_mpi_error(err_ctx):
+            msg = f"[ork2cfd] Default MPI failed (rc={rc}); retrying with -mpi=msmpi..."
+            if log_callback is not None:
+                with contextlib.suppress(Exception):
+                    log_callback(msg)
+            if line_callback is not None:
+                with contextlib.suppress(Exception):
+                    line_callback(msg)
+            return run_fluent_solve_blocking(
+                output_dir=out_dir,
+                ansys_install=ansys_install,
+                cores=cores,
+                mach_list=mach_list,
+                log_callback=log_callback,
+                line_callback=line_callback,
+                mpi="msmpi",
+                mesh_scale=mesh_scale,
+                allow_mpi_fallback=False,
+                clear_convergence_report=clear_convergence_report,
+            )
         raise AnsysError(
             f"ANSYS Fluent exited with code {rc}. Check '{log_path.name}'.\n{err_ctx}"
         )
+
+    # Auto-generate Mach, Pressure, Velocity+Streamlines, and Residual PNGs from HDF5
+    case_f, data_f, _existing_pngs = find_solved_files(out_dir)
+    if case_f is not None and data_f is not None:
+        try:
+            from .post_plots import generate_post_images
+
+            if log_callback is not None:
+                log_callback(
+                    "Generating Mach, Pressure, Velocity+Streamlines, and Residual plots..."
+                )
+            post_imgs = generate_post_images(out_dir)
+            if log_callback is not None and post_imgs:
+                log_callback(f"Generated {len(post_imgs)} CFD post-processing PNGs.")
+        except Exception as exc:
+            from ..run_log import get_run_log
+
+            get_run_log().log_exception(
+                "post_plots",
+                f"Skipped automatic HDF5 post-processing plots in {out_dir.name}",
+                exc,
+            )
 
     parsed = parse_cfd_results(out_dir)
     if parsed is None or not parsed.runs:

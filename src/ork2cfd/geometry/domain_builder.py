@@ -19,11 +19,10 @@ from OCP.BRepBuilderAPI import (
 )
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeRevol
+from OCP.GC import GC_MakeArcOfCircle, GC_MakeArcOfEllipse
 from OCP.GeomAbs import GeomAbs_Plane
-from OCP.GeomAPI import GeomAPI_Interpolate
-from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
+from OCP.gp import gp_Ax1, gp_Ax2, gp_Circ, gp_Dir, gp_Elips, gp_Pnt, gp_Trsf
 from OCP.GProp import GProp_GProps
-from OCP.TColgp import TColgp_HArray1OfPnt
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape
@@ -183,36 +182,43 @@ def build_cfd_domain(
     x_max_mm = (1.0 + down_L) * L_m * SCALE_M_TO_MM
     r_far_mm = r_far_m * SCALE_M_TO_MM
 
-    enclosure = _build_enclosure_solid_mm(
-        shape_kind=domain_config.shape,
-        x_min_mm=x_min_mm,
-        x_max_mm=x_max_mm,
-        r_far_mm=r_far_mm,
-        seam_angle_deg=seam_deg or 45.0,
-    )
-
-    cutter = BRepAlgoAPI_Cut(enclosure, oml_out.oml_shape)
-    cutter.SetFuzzyValue(1e-3)
-    cutter.Build()
-    if not cutter.IsDone():
-        raise GeometryBuildError("Boolean subtraction of rocket OML from fluid enclosure failed.")
-    fluid_shape = cutter.Shape()
-
-    # Apply symmetry slicing if requested
+    # Determine direct symmetry sector span to avoid Boolean Common through the bullet pole
+    direct_start_deg = 45.0 if seam_deg is None else seam_deg
+    direct_sweep_rad = 2.0 * math.pi
     clip_solid = None
+
     if mode == DomainMode.SYMMETRY_HALF:
         if rocket.has_cant:
             warnings.append("Fin cant breaks bilateral symmetry; Symmetry Half is approximate.")
-        clip_solid = BRepPrimAPI_MakeBox(
-            gp_Pnt(x_min_mm - 500.0, -r_far_mm - 500.0, 0.0),
-            gp_Pnt(x_max_mm + 500.0, r_far_mm + 500.0, r_far_mm + 500.0),
-        ).Shape()
+        if domain_config.shape == EnclosureShape.BOX:
+            enclosure = BRepPrimAPI_MakeBox(
+                gp_Pnt(x_min_mm, -r_far_mm, 0.0),
+                gp_Pnt(x_max_mm, r_far_mm, r_far_mm),
+            ).Shape()
+        else:
+            direct_start_deg = 0.0
+            direct_sweep_rad = math.pi
+            enclosure = _build_enclosure_solid_mm(
+                shape_kind=domain_config.shape,
+                x_min_mm=x_min_mm,
+                x_max_mm=x_max_mm,
+                r_far_mm=r_far_mm,
+                seam_angle_deg=direct_start_deg,
+                sweep_angle_rad=direct_sweep_rad,
+            )
     elif mode in {DomainMode.SYMMETRY_SECTOR, DomainMode.SYMMETRY_HALF_SECTOR}:
         n_sym = rocket.rotational_symmetry_order
         if n_sym <= 1:
             warnings.append(
                 "Incompatible fin counts across stages (rotational symmetry order = 1); "
                 "keeping full 360° fluid domain."
+            )
+            enclosure = _build_enclosure_solid_mm(
+                shape_kind=domain_config.shape,
+                x_min_mm=x_min_mm,
+                x_max_mm=x_max_mm,
+                r_far_mm=r_far_mm,
+                seam_angle_deg=direct_start_deg,
             )
         else:
             first_rot = rocket.all_fins[0].rotation_deg if rocket.all_fins else 0.0
@@ -227,24 +233,69 @@ def build_cfd_domain(
                         "Inter-stage fin rotation offset breaks bilateral mirror symmetry; "
                         "use rotational-periodic BCs on sector cut planes."
                     )
-                start_angle_deg = first_rot - (180.0 / n_sym)
-                sector_angle_rad = (2.0 * math.pi) / n_sym
+                direct_start_deg = first_rot - (180.0 / n_sym)
+                direct_sweep_rad = (2.0 * math.pi) / n_sym
             else:
                 if rocket.has_cant or not rocket.has_sector_mirror_symmetry:
                     warnings.append(
                         "Fin cant or inter-stage fin stagger is incompatible with "
                         "half-sector mirror symmetry."
                     )
-                start_angle_deg = first_rot
-                sector_angle_rad = math.pi / n_sym
+                direct_start_deg = first_rot
+                direct_sweep_rad = math.pi / n_sym
 
-            clip_solid = _build_sector_wedge_mm(
-                x_min_mm=x_min_mm - 500.0,
-                x_max_mm=x_max_mm + 500.0,
-                r_outer_mm=r_far_mm + 500.0,
-                start_angle_deg=start_angle_deg,
-                sweep_angle_rad=sector_angle_rad,
-            )
+            if domain_config.shape == EnclosureShape.BOX:
+                enclosure = _build_enclosure_solid_mm(
+                    shape_kind=domain_config.shape,
+                    x_min_mm=x_min_mm,
+                    x_max_mm=x_max_mm,
+                    r_far_mm=r_far_mm,
+                    seam_angle_deg=direct_start_deg,
+                )
+                clip_solid = _build_sector_wedge_mm(
+                    x_min_mm=x_min_mm - 500.0,
+                    x_max_mm=x_max_mm + 500.0,
+                    r_outer_mm=math.hypot(r_far_mm, r_far_mm) + 500.0,
+                    start_angle_deg=direct_start_deg,
+                    sweep_angle_rad=direct_sweep_rad,
+                )
+            else:
+                enclosure = _build_enclosure_solid_mm(
+                    shape_kind=domain_config.shape,
+                    x_min_mm=x_min_mm,
+                    x_max_mm=x_max_mm,
+                    r_far_mm=r_far_mm,
+                    seam_angle_deg=direct_start_deg,
+                    sweep_angle_rad=direct_sweep_rad,
+                )
+    else:
+        enclosure = _build_enclosure_solid_mm(
+            shape_kind=domain_config.shape,
+            x_min_mm=x_min_mm,
+            x_max_mm=x_max_mm,
+            r_far_mm=r_far_mm,
+            seam_angle_deg=direct_start_deg,
+        )
+
+    if mode in {
+        DomainMode.SYMMETRY_HALF,
+        DomainMode.SYMMETRY_SECTOR,
+        DomainMode.SYMMETRY_HALF_SECTOR,
+    } and (
+        (cad_config.include_rail_buttons and rocket.all_rail_buttons)
+        or (cad_config.include_launch_lugs and rocket.all_launch_lugs)
+    ):
+        warnings.append(
+            "Single-azimuth rail buttons or launch lugs break rotational/bilateral symmetry; "
+            "symmetry cuts will omit or replicate appendages asymmetrically."
+        )
+
+    cutter = BRepAlgoAPI_Cut(enclosure, oml_out.oml_shape)
+    cutter.SetFuzzyValue(1e-3)
+    cutter.Build()
+    if not cutter.IsDone():
+        raise GeometryBuildError("Boolean subtraction of rocket OML from fluid enclosure failed.")
+    fluid_shape = cutter.Shape()
 
     if clip_solid is not None:
         common = BRepAlgoAPI_Common(fluid_shape, clip_solid)
@@ -261,12 +312,21 @@ def build_cfd_domain(
         )
     warnings.extend(dom_stats.warnings)
 
-    # Build optional Bodies of Influence (BOIs) unclipped so BOI faces never lie coplanar on
-    # symmetry cut planes and cannot trigger multi-connection overlaps in Fluent Meshing.
+    # Build optional Bodies of Influence (BOIs) unclipped and clamped inside enclosure bounds
     boi_solids: list[tuple[str, TopoDS_Shape]] = (
-        _build_bois_mm(rocket, domain_config) if domain_config.boi.enabled else []
+        _build_bois_mm(
+            rocket,
+            domain_config,
+            x_min_mm=x_min_mm,
+            x_max_mm=x_max_mm,
+            r_far_mm=r_far_mm,
+        )
+        if domain_config.boi.enabled
+        else []
     )
 
+    fin_intervals = _build_fin_zone_intervals(rocket)
+    app_intervals = _build_appendage_intervals(rocket, cad_config)
     faces = _classify_fluid_domain_faces(
         fluid_shape=fluid_shape,
         rocket=rocket,
@@ -276,6 +336,12 @@ def build_cfd_domain(
         r_far_mm=r_far_mm,
         shape_kind=domain_config.shape,
         mode=mode,
+        fin_intervals=fin_intervals,
+        app_intervals=app_intervals,
+        rocket_x_max_mm=max(
+            [rocket.total_length * SCALE_M_TO_MM]
+            + [x1 * SCALE_M_TO_MM for _, x1, _ in fin_intervals]
+        ),
     )
     zone_counts = _count_zones(faces)
 
@@ -343,22 +409,33 @@ def _build_2d_axisymmetric_domain(
     dom_2d = cut.Shape()
     stats = validate_brep_shape(dom_2d, expect_2d=True)
 
-    face_entries = [
-        FaceZoneEntry(
-            face=TopoDS.Face_s(Exp.Current()),
-            zone_name="fluid_domain_2d",
-            centroid_m=(0.0, 0.5 * r_far_mm / SCALE_M_TO_MM, 0.0),
-            area_m2=stats.surface_area_m2,
-            bbox_min_m=stats.bbox_min_m,
-            bbox_max_m=stats.bbox_max_m,
+    face_entries: list[FaceZoneEntry] = []
+    inv_s = 1.0 / SCALE_M_TO_MM
+    f_exp = TopExp_Explorer(dom_2d, TopAbs_FACE)
+    while f_exp.More():
+        f_cur = TopoDS.Face_s(f_exp.Current())
+        f_props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(f_cur, f_props)
+        fc = f_props.CentreOfMass()
+        f_box = Bnd_Box()
+        BRepBndLib.AddOptimal_s(f_cur, f_box, False, False)
+        fmin = f_box.CornerMin()
+        fmax = f_box.CornerMax()
+        face_entries.append(
+            FaceZoneEntry(
+                face=f_cur,
+                zone_name="fluid_domain_2d",
+                centroid_m=(fc.X() * inv_s, fc.Y() * inv_s, fc.Z() * inv_s),
+                area_m2=float(f_props.Mass()) * (inv_s**2),
+                bbox_min_m=(fmin.X() * inv_s, fmin.Y() * inv_s, fmin.Z() * inv_s),
+                bbox_max_m=(fmax.X() * inv_s, fmax.Y() * inv_s, fmax.Z() * inv_s),
+            )
         )
-        for Exp in [TopExp_Explorer(dom_2d, TopAbs_FACE)]
-        if Exp.More()
-    ]
+        f_exp.Next()
 
     report = GeometryReport(
         is_valid=stats.is_valid,
-        is_watertight=True,
+        is_watertight=stats.is_watertight,
         solid_count=0,
         free_edge_count=0,
         min_edge_length_m=stats.min_edge_length_m,
@@ -393,65 +470,65 @@ def _build_enclosure_solid_mm(
     x_max_mm: float,
     r_far_mm: float,
     seam_angle_deg: float,
+    sweep_angle_rad: float = 2.0 * math.pi,
 ) -> TopoDS_Shape:
-    """Create the outer farfield solid volume in mm."""
-    if shape_kind == EnclosureShape.CYLINDER:
-        ax = gp_Ax2(gp_Pnt(x_min_mm, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0))
-        cyl = BRepPrimAPI_MakeCylinder(ax, r_far_mm, x_max_mm - x_min_mm).Shape()
-        return _rotate_x_mm(cyl, seam_angle_deg)
-
+    """Create the outer farfield solid volume (or direct symmetry sector) in mm."""
     if shape_kind == EnclosureShape.BOX:
         return BRepPrimAPI_MakeBox(
             gp_Pnt(x_min_mm, -r_far_mm, -r_far_mm),
             gp_Pnt(x_max_mm, r_far_mm, r_far_mm),
         ).Shape()
 
-    # BULLET: smooth quarter-ellipse spline dome from (x_min, 0) to (0, r_far) + cylinder to x_max
-    n_arc = 24
-    a = abs(x_min_mm)
-    arr = TColgp_HArray1OfPnt(1, n_arc + 1)
-    for i in range(n_arc + 1):
-        theta = (i / n_arc) * (0.5 * math.pi)
-        px = -a * math.cos(theta)
-        py = r_far_mm * math.sin(theta)
-        arr.SetValue(i + 1, gp_Pnt(px, py, 0.0))
-
+    axis_x = gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0))
     wire = BRepBuilderAPI_MakeWire()
-    interp = GeomAPI_Interpolate(arr, False, 1e-3)
-    interp.Perform()
-    if interp.IsDone():
-        wire.Add(BRepBuilderAPI_MakeEdge(interp.Curve()).Edge())
+    if shape_kind == EnclosureShape.CYLINDER:
+        for p0, p1 in (
+            (gp_Pnt(x_min_mm, 0.0, 0.0), gp_Pnt(x_min_mm, r_far_mm, 0.0)),
+            (gp_Pnt(x_min_mm, r_far_mm, 0.0), gp_Pnt(x_max_mm, r_far_mm, 0.0)),
+            (gp_Pnt(x_max_mm, r_far_mm, 0.0), gp_Pnt(x_max_mm, 0.0, 0.0)),
+            (gp_Pnt(x_max_mm, 0.0, 0.0), gp_Pnt(x_min_mm, 0.0, 0.0)),
+        ):
+            wire.Add(BRepBuilderAPI_MakeEdge(p0, p1).Edge())
     else:
-        for i in range(1, n_arc + 1):
-            wire.Add(BRepBuilderAPI_MakeEdge(arr.Value(i), arr.Value(i + 1)).Edge())
+        # BULLET: exact analytic quarter-ellipse (or circle) from (-a, 0, 0) to (0, r_far, 0)
+        a = abs(x_min_mm)
+        p_pole = gp_Pnt(-a, 0.0, 0.0)
+        p_eq = gp_Pnt(0.0, r_far_mm, 0.0)
+        if abs(a - r_far_mm) <= 1e-6:
+            ax2 = gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, -1.0), gp_Dir(-1.0, 0.0, 0.0))
+            circ = gp_Circ(ax2, a)
+            dome_curve = GC_MakeArcOfCircle(circ, 0.0, 0.5 * math.pi, True).Value()
+            dome_edge = BRepBuilderAPI_MakeEdge(dome_curve, p_pole, p_eq).Edge()
+        elif a > r_far_mm:
+            ax2 = gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, -1.0), gp_Dir(-1.0, 0.0, 0.0))
+            elips = gp_Elips(ax2, a, r_far_mm)
+            dome_curve = GC_MakeArcOfEllipse(elips, 0.0, 0.5 * math.pi, True).Value()
+            dome_edge = BRepBuilderAPI_MakeEdge(dome_curve, p_pole, p_eq).Edge()
+        else:
+            ax2 = gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0), gp_Dir(0.0, 1.0, 0.0))
+            elips = gp_Elips(ax2, r_far_mm, a)
+            dome_curve = GC_MakeArcOfEllipse(elips, 0.5 * math.pi, 0.0, False).Value()
+            dome_edge = BRepBuilderAPI_MakeEdge(dome_curve, p_pole, p_eq).Edge()
 
-    wire.Add(
-        BRepBuilderAPI_MakeEdge(gp_Pnt(0.0, r_far_mm, 0.0), gp_Pnt(x_max_mm, r_far_mm, 0.0)).Edge()
-    )
-    wire.Add(
-        BRepBuilderAPI_MakeEdge(
-            gp_Pnt(x_max_mm, r_far_mm, 0.0), gp_Pnt(x_max_mm, 0.0, 0.0)
-        ).Edge()
-    )
-    wire.Add(
-        BRepBuilderAPI_MakeEdge(gp_Pnt(x_max_mm, 0.0, 0.0), gp_Pnt(x_min_mm, 0.0, 0.0)).Edge()
-    )
+        wire.Add(dome_edge)
+        wire.Add(BRepBuilderAPI_MakeEdge(p_eq, gp_Pnt(x_max_mm, r_far_mm, 0.0)).Edge())
+        wire.Add(
+            BRepBuilderAPI_MakeEdge(
+                gp_Pnt(x_max_mm, r_far_mm, 0.0), gp_Pnt(x_max_mm, 0.0, 0.0)
+            ).Edge()
+        )
+        wire.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(x_max_mm, 0.0, 0.0), p_pole).Edge())
 
     face = BRepBuilderAPI_MakeFace(wire.Wire()).Face()
     if abs(seam_angle_deg) > 1e-4:
         trsf = gp_Trsf()
-        trsf.SetRotation(
-            gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0)),
-            math.radians(seam_angle_deg),
-        )
+        trsf.SetRotation(axis_x, math.radians(seam_angle_deg))
         face = TopoDS.Face_s(BRepBuilderAPI_Transform(face, trsf, True).Shape())
 
-    revol = BRepPrimAPI_MakeRevol(
-        face, gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0)), 2.0 * math.pi
-    )
+    revol = BRepPrimAPI_MakeRevol(face, axis_x, sweep_angle_rad)
     revol.Build()
     if not revol.IsDone():
-        raise GeometryBuildError("Bullet enclosure revolution failed.")
+        raise GeometryBuildError(f"{shape_kind.value} enclosure revolution failed.")
     return revol.Shape()
 
 
@@ -488,8 +565,11 @@ def _build_sector_wedge_mm(
 def _build_bois_mm(
     rocket: RocketModel,
     domain_config: DomainConfig,
+    x_min_mm: float | None = None,
+    x_max_mm: float | None = None,
+    r_far_mm: float | None = None,
 ) -> list[tuple[str, TopoDS_Shape]]:
-    """Construct nearfield and wake Body-of-Influence solids in mm."""
+    """Construct nearfield and wake Body-of-Influence solids in mm, clamped inside enclosure."""
     boi = domain_config.boi
     L_m = rocket.total_length
     r_fin_max_m = 0.5 * rocket.max_fin_span_diameter
@@ -499,8 +579,19 @@ def _build_bois_mm(
     x_nf_end = (1.0 + boi.nearfield_downstream_L) * L_m * SCALE_M_TO_MM
     r_nf = max(r_fin_max_m * boi.nearfield_radius_factor, rocket.max_radius * 2.5) * SCALE_M_TO_MM
 
+    if x_min_mm is not None:
+        margin_mm = max(20.0, 0.05 * abs(x_min_mm))
+        x_nf_start = max(x_min_mm + margin_mm, x_nf_start)
+    if x_max_mm is not None:
+        x_nf_end = min(x_max_mm - 50.0, x_nf_end)
+    if r_far_mm is not None:
+        r_nf = min(0.85 * r_far_mm, r_nf)
+    if x_nf_end <= x_nf_start + 10.0 or r_nf <= 5.0:
+        return []
+
     ax_nf = gp_Ax2(gp_Pnt(x_nf_start, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0))
     nf_solid = BRepPrimAPI_MakeCylinder(ax_nf, r_nf, x_nf_end - x_nf_start).Shape()
+    solids: list[tuple[str, TopoDS_Shape]] = [("boi_nearfield", nf_solid)]
 
     # Wake tapered cone extending downstream behind nearfield BOI with a positive axial gap
     gap_mm = max(5.0, 0.005 * L_m * SCALE_M_TO_MM)
@@ -511,13 +602,21 @@ def _build_bois_mm(
         r_nf * 1.15,
         r_fin_max_m * boi.wake_end_radius_factor * SCALE_M_TO_MM,
     )
+    if x_max_mm is not None:
+        x_wk_end = min(x_max_mm - 20.0, x_wk_end)
+    if r_far_mm is not None:
+        r_wk_end = min(0.90 * r_far_mm, r_wk_end)
 
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
+    if x_wk_end > x_wk_start + 10.0 and r_wk_end > 5.0:
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
 
-    ax_wk = gp_Ax2(gp_Pnt(x_wk_start, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0))
-    wk_solid = BRepPrimAPI_MakeCone(ax_wk, r_wk_start, r_wk_end, x_wk_end - x_wk_start).Shape()
+        ax_wk = gp_Ax2(gp_Pnt(x_wk_start, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0))
+        wk_solid = BRepPrimAPI_MakeCone(
+            ax_wk, r_wk_start, r_wk_end, x_wk_end - x_wk_start
+        ).Shape()
+        solids.append(("boi_wake", wk_solid))
 
-    return [("boi_nearfield", nf_solid), ("boi_wake", wk_solid)]
+    return solids
 
 
 def _rotate_x_mm(shape: TopoDS_Shape, angle_deg: float) -> TopoDS_Shape:
@@ -525,6 +624,18 @@ def _rotate_x_mm(shape: TopoDS_Shape, angle_deg: float) -> TopoDS_Shape:
     trsf = gp_Trsf()
     trsf.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0)), math.radians(angle_deg))
     return BRepBuilderAPI_Transform(shape, trsf, True).Shape()
+
+
+def _max_body_radius_at_m(rocket: RocketModel, x_m: float) -> float:
+    """Return max outer radius across touching body components at step junctions."""
+    hits = [
+        comp.radius_at_local_x(max(0.0, min(comp.length, x_m - comp.axial_start)))
+        for comp in rocket.all_components
+        if comp.axial_start - 1e-4 <= x_m <= comp.axial_end + 1e-4
+    ]
+    if hits:
+        return max(hits)
+    return rocket.radius_at_x(max(0.0, min(rocket.total_length, x_m)))
 
 
 def _face_metrics(
@@ -543,7 +654,7 @@ def _face_metrics(
     max_excess = 0.0
     if rocket is not None:
         cx_m = max(0.0, min(rocket.total_length, c.X() / SCALE_M_TO_MM))
-        max_excess = max(0.0, r_max - rocket.radius_at_x(cx_m) * SCALE_M_TO_MM)
+        max_excess = max(0.0, r_max - _max_body_radius_at_m(rocket, cx_m) * SCALE_M_TO_MM)
 
     e_exp = TopExp_Explorer(face, TopAbs_EDGE)
     while e_exp.More():
@@ -557,7 +668,7 @@ def _face_metrics(
             r_max = max(r_max, r)
             if rocket is not None:
                 px_m = max(0.0, min(rocket.total_length, p.X() / SCALE_M_TO_MM))
-                r_body = rocket.radius_at_x(px_m) * SCALE_M_TO_MM
+                r_body = _max_body_radius_at_m(rocket, px_m) * SCALE_M_TO_MM
                 max_excess = max(max_excess, r - r_body)
         e_exp.Next()
 
@@ -745,9 +856,13 @@ def _classify_fluid_domain_faces(
     r_far_mm: float,
     shape_kind: EnclosureShape,
     mode: DomainMode,
+    fin_intervals: list[tuple[float, float, str]] | None = None,
+    app_intervals: list[tuple[float, float, str]] | None = None,
+    rocket_x_max_mm: float | None = None,
 ) -> list[FaceZoneEntry]:
     """Classify every face of the fluid domain into farfield/inlet/outlet/symmetry/rocket zones."""
     L_mm = rocket.total_length * SCALE_M_TO_MM
+    r_xmax_mm = rocket_x_max_mm if rocket_x_max_mm is not None else L_mm
     inv_s = 1.0 / SCALE_M_TO_MM
     entries: list[FaceZoneEntry] = []
 
@@ -768,10 +883,19 @@ def _classify_fluid_domain_faces(
             r_far_mm=r_far_mm,
             L_mm=L_mm,
             mode=mode,
+            rocket_x_max_mm=r_xmax_mm,
         )
         if zone is None:
             zone = _classify_rocket_wall_face(
-                face, cx, r_max_surf, max_excess, L_mm, rocket, segment_meta
+                face,
+                cx,
+                r_max_surf,
+                max_excess,
+                L_mm,
+                rocket,
+                segment_meta,
+                fin_intervals=fin_intervals,
+                app_intervals=app_intervals,
             )
 
         entries.append(
@@ -799,8 +923,10 @@ def _classify_outer_or_symmetry_face(
     r_far_mm: float,
     L_mm: float,
     mode: DomainMode,
+    rocket_x_max_mm: float | None = None,
 ) -> str | None:
     """Identify outlet, inlet, farfield, or symmetry cut faces on the outer boundary."""
+    r_xmax_mm = rocket_x_max_mm if rocket_x_max_mm is not None else L_mm
     surf = BRepAdaptor_Surface(face)
     is_plane = surf.GetType() == GeomAbs_Plane
 
@@ -821,11 +947,11 @@ def _classify_outer_or_symmetry_face(
             and abs(n.X()) < 0.05
             and pln.Distance(gp_Pnt(0.0, 0.0, 0.0)) < 5.0
             and r_max_surf > 0.70 * r_far_mm
-            and (xmax - xmin) > max(L_mm, 0.5 * r_far_mm)
+            and (xmax - xmin) > max(L_mm, 0.5 * (x_max_mm - x_min_mm))
         ):
             return "symmetry"
 
-    if r_max_surf > 0.75 * r_far_mm:
+    if r_max_surf > 0.75 * r_far_mm or xmax < -50.0 or xmin > r_xmax_mm + 50.0:
         return "farfield"
 
     return None
@@ -839,10 +965,14 @@ def _classify_rocket_wall_face(
     L_mm: float,
     rocket: RocketModel,
     segment_meta: tuple[ProfileSegmentMeta, ...],
+    fin_intervals: list[tuple[float, float, str]] | None = None,
+    app_intervals: list[tuple[float, float, str]] | None = None,
 ) -> str:
     """Classify a face belonging to the rocket OML surface."""
     cx_m = cx / SCALE_M_TO_MM
-    r_body_mm = rocket.radius_at_x(max(0.0, min(rocket.total_length, cx_m))) * SCALE_M_TO_MM
+    r_body_mm = _max_body_radius_at_m(
+        rocket, max(0.0, min(rocket.total_length, cx_m))
+    ) * SCALE_M_TO_MM
 
     surf = BRepAdaptor_Surface(face)
     if surf.GetType() == GeomAbs_Plane:
@@ -850,8 +980,17 @@ def _classify_rocket_wall_face(
         if abs(n.X()) > 0.95 and abs(cx - L_mm) < 2.0 and r_max_surf <= r_body_mm + 2.0:
             return "rocket_base"
 
-    # Fin surfaces protrude radially beyond the local axisymmetric body profile
+    # Appendages vs fins protruding radially beyond the local axisymmetric body profile
     if max_excess_mm > 2.5:
+        if app_intervals:
+            app_hit = _match_axial_interval(cx_m, app_intervals, tol_m=0.004)
+            fin_hit = (
+                _match_axial_interval(cx_m, fin_intervals, tol_m=0.006)
+                if fin_intervals
+                else None
+            )
+            if app_hit is not None and fin_hit is None:
+                return "rocket_appendages"
         return "rocket_fins"
 
     for seg in segment_meta:

@@ -63,3 +63,59 @@ def test_oml_real_team_ork_files(ork_path: Path) -> None:
     assert out.oml_stats.is_watertight
     assert out.oml_stats.free_edge_count == 0
     assert out.oml_stats.volume_m3 > 0.0
+
+
+def test_wave2_conical_blunting_canted_sagitta_and_fillets(tmp_path: Path) -> None:
+    """Verify conical tip blunting, canted fin root sagitta, and clean root fillets."""
+    from ork2cfd.geometry.validator import validate_brep_shape
+    from ork2cfd.models import BodyComponent, FinCrossSection, FinSet, RocketModel, Stage
+
+    rkt = RocketModel(
+        name="CantedCone",
+        stages=(
+            Stage(
+                name="S1",
+                components=(
+                    BodyComponent(
+                        "Cone", "nosecone", 0.25, 0.0, 0.03, shape="conical",
+                        axial_start=0.0, axial_end=0.25,
+                    ),
+                    BodyComponent(
+                        "Body", "bodytube", 0.50, 0.03, 0.03,
+                        axial_start=0.25, axial_end=0.75,
+                        fins=(
+                            FinSet(
+                                "Canted", "trapezoid", 4, 0.20, 0.08, 0.06, 0.04, 0.003,
+                                FinCrossSection.SQUARE, cant_deg=10.0, fillet_radius=0.004,
+                                global_root_le_x=0.50, global_root_te_x=0.70,
+                            ),
+                        ),
+                    ),
+                ),
+                axial_start=0.0,
+                axial_end=0.75,
+            ),
+        ),
+    )
+    out = build_rocket_oml(rkt, CadConfig(tip_blunt_radius_m=0.003, apply_fin_fillets=True))
+    assert out.oml_stats.is_valid
+    assert out.oml_stats.is_watertight
+    assert out.oml_stats.solid_count == 1
+    assert out.oml_stats.free_edge_count == 0
+
+    # Disconnected two-solid compound must fail strict single-solid watertightness
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Trsf, gp_Vec
+    from OCP.TopoDS import TopoDS_Compound
+
+    comp = TopoDS_Compound()
+    builder = BRep_Builder()
+    builder.MakeCompound(comp)
+    builder.Add(comp, out.oml_shape)
+    trsf = gp_Trsf()
+    trsf.SetTranslation(gp_Vec(0.0, 0.0, 500.0))
+    builder.Add(comp, BRepBuilderAPI_Transform(out.oml_shape, trsf, True).Shape())
+    st_multi = validate_brep_shape(comp)
+    assert st_multi.solid_count == 2
+    assert st_multi.is_watertight is False

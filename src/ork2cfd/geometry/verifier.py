@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 
 import numpy as np
+from OCP.Bnd import Bnd_Box
+from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
@@ -211,17 +213,18 @@ def load_step_for_verification(step_path: Path) -> DomainBuildOutput:
         cm = props.CentreOfMass()
         centroid_m = (cm.X() * inv_s, cm.Y() * inv_s, cm.Z() * inv_s)
         area_m2 = float(props.Mass()) * inv_s2
+        fbox = Bnd_Box()
+        BRepBndLib.AddOptimal_s(face, fbox, False, False)
+        fbmin = fbox.CornerMin()
+        fbmax = fbox.CornerMax()
 
-        zone = (
-            _match_zone_from_manifest(centroid_m, manifest_centroids)
-            if manifest_centroids
-            else None
-        )
-        if zone is None:
-            for ref_face, ref_name in xcaf_face_names:
-                if face.IsSame(ref_face):
-                    zone = ref_name
-                    break
+        zone = None
+        for ref_face, ref_name in xcaf_face_names:
+            if face.IsSame(ref_face):
+                zone = ref_name
+                break
+        if zone is None and manifest_centroids:
+            zone = _match_zone_from_manifest(centroid_m, manifest_centroids)
         if not zone:
             zone = main_name or "imported_cad"
 
@@ -232,12 +235,17 @@ def load_step_for_verification(step_path: Path) -> DomainBuildOutput:
                 zone_name=zone,
                 centroid_m=centroid_m,
                 area_m2=area_m2,
+                bbox_min_m=(fbmin.X() * inv_s, fbmin.Y() * inv_s, fbmin.Z() * inv_s),
+                bbox_max_m=(fbmax.X() * inv_s, fbmax.Y() * inv_s, fbmax.Z() * inv_s),
             )
         )
         f_exp.Next()
 
     oml_vol = float(manifest.get("validation", {}).get("oml_volume_m3", 0.0)) if manifest else 0.0
     ref_area = float(manifest.get("rocket_reference_area_m2", 0.0)) if manifest else 0.0
+    rocket_area = sum(
+        e.area_m2 for e in face_zones if e.zone_name not in _NON_ROCKET_ZONES
+    )
     report = GeometryReport(
         is_valid=main_stats.is_valid,
         is_watertight=main_stats.is_watertight,
@@ -246,7 +254,7 @@ def load_step_for_verification(step_path: Path) -> DomainBuildOutput:
         min_edge_length_m=main_stats.min_edge_length_m,
         sliver_face_count=main_stats.sliver_face_count,
         oml_volume_m3=oml_vol,
-        oml_wetted_area_m2=main_stats.surface_area_m2 if oml_vol == 0.0 else 0.0,
+        oml_wetted_area_m2=(rocket_area if rocket_area > 0.0 else main_stats.surface_area_m2),
         oml_frontal_area_m2=ref_area,
         domain_volume_m3=main_stats.volume_m3,
         bbox_min_m=main_stats.bbox_min_m,
@@ -500,18 +508,25 @@ def _expected_oml_axial_length(rocket: RocketModel) -> float:
     x_min = 0.0
     x_max = rocket.total_length
     for fin in rocket.all_fins:
+        if fin.fin_count <= 0 or fin.span <= 0.0:
+            continue
         x_le = fin.global_root_le_x
-        x_min = min(x_min, x_le, fin.global_root_te_x)
-        x_max = max(x_max, x_le, fin.global_root_te_x)
+        x_te = fin.global_root_te_x
         if fin.points:
             xs = [x_le + px for px, _py in fin.points]
-            x_min = min(x_min, min(xs))
-            x_max = max(x_max, max(xs))
+            f_min, f_max = min(xs), max(xs)
         else:
             x_tip_le = x_le + fin.sweep_length
             x_tip_te = x_tip_le + fin.tip_chord
-            x_min = min(x_min, x_tip_le, x_tip_te)
-            x_max = max(x_max, x_tip_le, x_tip_te)
+            f_min = min(x_le, x_te, x_tip_le, x_tip_te)
+            f_max = max(x_le, x_te, x_tip_le, x_tip_te)
+        if abs(fin.cant_deg) > 1e-4:
+            x_mid = 0.5 * (x_le + x_te)
+            c = abs(math.cos(math.radians(fin.cant_deg)))
+            f_min = x_mid + (f_min - x_mid) * c
+            f_max = x_mid + (f_max - x_mid) * c
+        x_min = min(x_min, f_min)
+        x_max = max(x_max, f_max)
     return max(0.0, x_max - x_min)
 
 
@@ -590,6 +605,19 @@ def verify_cad_model(
         )
 
         expected_r = 0.5 * rocket.max_fin_span_diameter
+        if cad_config is not None:
+            if cad_config.include_rail_buttons:
+                for rb in rocket.all_rail_buttons:
+                    for idx in range(max(1, rb.instance_count)):
+                        xm = rb.axial_x + idx * rb.instance_separation
+                        expected_r = max(expected_r, rocket.radius_at_x(xm) + rb.height)
+            if cad_config.include_launch_lugs:
+                for lug in rocket.all_launch_lugs:
+                    for idx in range(max(1, lug.instance_count)):
+                        xm = lug.axial_x + idx * lug.instance_separation + 0.5 * lug.length
+                        expected_r = max(
+                            expected_r, rocket.radius_at_x(xm) + 2.0 * lug.outer_radius
+                        )
         if mode in {
             DomainMode.SYMMETRY_HALF,
             DomainMode.SYMMETRY_SECTOR,

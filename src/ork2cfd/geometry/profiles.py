@@ -118,14 +118,14 @@ def _apply_nose_tip_blunting(
     pts_m: list[tuple[float, float]],
     nose: BodyComponent,
     tip_blunt_radius_m: float,
-) -> list[tuple[float, float]]:
-    """Replace sharp apex singularity at x=0 with a smooth elliptical dome cap."""
+) -> tuple[list[tuple[float, float]], bool]:
+    """Replace sharp apex singularity at x=0 with a G1-tangent dome cap."""
     if tip_blunt_radius_m <= 0.0 or nose.aft_radius <= 0.0 or nose.length <= 0.0:
-        return pts_m
+        return pts_m, False
 
     r_target = min(tip_blunt_radius_m, 0.12 * nose.aft_radius, 0.15 * nose.length)
     if r_target <= 1e-6:
-        return pts_m
+        return pts_m, False
 
     join_idx = None
     for idx, (x, r) in enumerate(pts_m):
@@ -134,23 +134,38 @@ def _apply_nose_tip_blunting(
             break
 
     if join_idx is None:
-        return pts_m
+        return pts_m, False
 
     x_start = pts_m[0][0]
     x_join, r_join = pts_m[join_idx]
     dx = x_join - x_start
     if dx <= 1e-6 or r_join <= 1e-6:
-        return pts_m
+        return pts_m, False
+
+    # Match slope dr/dx at join_idx using a quadratic Bezier cap (vertical tangent at x_start)
+    next_idx = min(len(pts_m) - 1, join_idx + 1)
+    prev_idx = max(0, join_idx - 1)
+    tan_dx = max(1e-9, pts_m[next_idx][0] - pts_m[prev_idx][0])
+    tan_dr = max(0.0, pts_m[next_idx][1] - pts_m[prev_idx][1])
+    y_ctrl = r_join - (tan_dr / tan_dx) * dx
 
     cap_samples = 10
     cap_pts: list[tuple[float, float]] = []
-    for i in range(cap_samples):
-        theta = (i / cap_samples) * (0.5 * math.pi)
-        cx = x_start + dx * (1.0 - math.cos(theta))
-        cr = r_join * math.sin(theta)
-        cap_pts.append((cx, cr))
+    if 0.05 * r_join <= y_ctrl < 0.98 * r_join:
+        for i in range(cap_samples):
+            t = i / cap_samples
+            u = 1.0 - t
+            cx = (u * u + 2.0 * u * t) * x_start + (t * t) * x_join
+            cr = 2.0 * u * t * y_ctrl + (t * t) * r_join
+            cap_pts.append((cx, cr))
+    else:
+        for i in range(cap_samples):
+            theta = (i / cap_samples) * (0.5 * math.pi)
+            cx = x_start + dx * (1.0 - math.cos(theta))
+            cr = r_join * math.sin(theta)
+            cap_pts.append((cx, cr))
 
-    return cap_pts + pts_m[join_idx:]
+    return cap_pts + pts_m[join_idx:], True
 
 
 def _classify_component_zone(comp: BodyComponent) -> str:
@@ -212,8 +227,11 @@ def build_meridian_spans_mm(
         c_pts_m = generate_component_profile_points(
             comp, num_points=cad_config.curve_samples, global_coords=True
         )
+        cap_added = False
         if idx == 0 and comp.component_type == "nosecone":
-            c_pts_m = _apply_nose_tip_blunting(c_pts_m, comp, cad_config.tip_blunt_radius_m)
+            c_pts_m, cap_added = _apply_nose_tip_blunting(
+                c_pts_m, comp, cad_config.tip_blunt_radius_m
+            )
 
         zone = comp_names[idx] if comp_names is not None else _classify_component_zone(comp)
         if (
@@ -250,10 +268,17 @@ def build_meridian_spans_mm(
                 )
 
         is_curved = _is_curved_component(comp) and len(pts_mm) > 2
-        if not is_curved and len(pts_mm) >= 2:
-            pts_mm = [pts_mm[0], pts_mm[-1]]
-
-        raw_spans.append(MeridianCurveSpan(points_mm=tuple(pts_mm), is_curved=is_curved))
+        if not is_curved and cap_added and len(pts_mm) > 10:
+            # Conical nosecone with blunt cap: keep curved dome span (11 pts) + straight frustum
+            cap_mm = pts_mm[:11]
+            raw_spans.append(MeridianCurveSpan(points_mm=tuple(cap_mm), is_curved=True))
+            raw_spans.append(
+                MeridianCurveSpan(points_mm=(cap_mm[-1], pts_mm[-1]), is_curved=False)
+            )
+        else:
+            if not is_curved and len(pts_mm) >= 2:
+                pts_mm = [pts_mm[0], pts_mm[-1]]
+            raw_spans.append(MeridianCurveSpan(points_mm=tuple(pts_mm), is_curved=is_curved))
 
     if not merge_collinear:
         return raw_spans, segment_meta

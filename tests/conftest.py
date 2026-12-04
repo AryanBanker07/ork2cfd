@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
+MAIN_TEST_ORK = (
+    Path(__file__).resolve().parent.parent / "sample orks" / "BANANA_29_11_26 .ork"
+)
+
 REAL_ORK_CANDIDATES = [
+    MAIN_TEST_ORK,
     Path(
         r"C:\Users\banke\OneDrive\Desktop\abhyuday\year 2\prefinal_ork_brahma\brahma_prefinal.ork"
     ),

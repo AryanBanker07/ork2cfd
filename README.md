@@ -66,7 +66,17 @@ ork2cfd convert rocket.ork -o ./rocket_gci --mach 0.80 --mode symmetry_sector --
 
 # Verify & inspect any .ork design or exported .step file in 3D HTML + 4-view PNG
 ork2cfd verify rocket.ork -o ./verify_out --mode fluid_domain --open
+
+# Constrained Bayesian fin shape optimization using the updated NACA TN 4197 / Bennett (PoF #615) flutter formula
+ork2cfd optimize-fins rocket.ork -o ./fin_opt --mach 1.75 --alt 4000 --min-sm 2.0 --min-flutter-fos 2.0 --shear-modulus-gpa 15.0 --flutter-epsilon-mode swept_centroid
 ```
+
+### Fin Flutter Constraint Model
+Fin optimization enforces $V_f \ge \text{FOS} \cdot V_{\text{flight}}$ using the updated **NACA TN 4197 / John K. Bennett (*Peak of Flight* #615 & #617)** equation (replacing the older *PoF* #291 `1.337 / 2` approximation that overestimated $V_f$ by $\sqrt{2}$):
+
+$$V_f = a \sqrt{\frac{G_E}{\frac{Y A^3}{(t/c_r)^3 (A + 2)} \left(\frac{\lambda + 1}{2}\right) \left(\frac{P}{P_o}\right)}}, \qquad Y = \frac{24 \, \varepsilon \, k \, P_o}{\pi}$$
+
+with $k = 1.4$ and $P_o = 101.325\text{ kPa}$. By default (`--flutter-epsilon-mode swept_centroid`), $\varepsilon = C_x / c_r - 0.25$ uses the exact trapezoidal fin centroid $C_x$ (accounting for sweep length $m$); pass `--flutter-epsilon-mode symmetric` (or switch **Flutter $\varepsilon$ Mode** in the GUI) to fix $\varepsilon = 0.25$ ($Y = 270.92\text{ kPa} \equiv 39.3\text{ psi}$).
 
 ## Next Steps: Viewing Results in ANSYS Fluent & CFD-Post
 

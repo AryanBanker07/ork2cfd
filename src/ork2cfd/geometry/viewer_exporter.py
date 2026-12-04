@@ -20,7 +20,7 @@ from .domain_builder import DomainBuildOutput
 from .profiles import generate_component_profile_points
 from .step_exporter import zone_color_rgb
 from .tessellation import ZoneMesh
-from .verifier import _NON_ROCKET_ZONES
+from .verifier import _NON_ROCKET_ZONES, _expected_oml_axial_length
 
 _EXTRA_COLORS_RGB: dict[str, tuple[float, float, float]] = {
     "fluid_domain_2d": (0.38, 0.65, 0.98),
@@ -77,7 +77,7 @@ def export_cad_viewer_html(
     total_tris = sum(int(m.triangles.shape[0]) for m in all_list)
     geom = domain_out.report
     oml_len = (
-        rocket.total_length
+        _expected_oml_axial_length(rocket)
         if rocket is not None
         else max(0.0, oml_bmax[0] - oml_bmin[0])
     )
@@ -253,6 +253,70 @@ def _draw_ork_meridian_overlay(ax, rocket: RocketModel) -> None:
         )
 
 
+def _draw_side_elevation_panel(
+    ax,
+    meshes: list[ZoneMesh],
+    is_one_sided: bool,
+) -> float:
+    """Render side elevation (X-Y); mirror axisymmetric/one-sided sector CAD across centerline."""
+    if not is_one_sided:
+        _draw_projection_panel(ax, meshes, axes_idx=(0, 1))
+        bmin, bmax = _mesh_extents(meshes)
+        return max(abs(bmin[1]), abs(bmax[1]), 0.05)
+
+    r_max = 0.05
+    for mesh in meshes:
+        if mesh.vertices_m.size == 0:
+            continue
+        col = _zone_color(mesh.zone_name)
+        lname = mesh.zone_name.lower()
+        verts = mesh.vertices_m
+        radii = np.hypot(verts[:, 1], verts[:, 2])
+        r_max = max(r_max, float(radii.max()))
+
+        is_fin_or_app = any(tok in lname for tok in ("fin", "appendage", "rail", "lug"))
+        if is_fin_or_app:
+            sub_t = _subsample_tris(mesh, max_tris=3500)
+            tri_v = verts[sub_t]
+            tri_r = np.hypot(tri_v[:, :, 1], tri_v[:, :, 2])
+            pts_pos = np.stack([tri_v[:, :, 0], tri_r], axis=-1)
+            pts_neg = np.stack([tri_v[:, :, 0], -tri_r], axis=-1)
+            for pts_2d in (pts_pos, pts_neg):
+                coll = PolyCollection(
+                    pts_2d,
+                    facecolors=[(*col, 0.72)],
+                    edgecolors=[(*col, 0.95)],
+                    linewidths=0.3,
+                )
+                ax.add_collection(coll)
+            continue
+
+        x_vals = verts[:, 0]
+        if "base" in lname or float(np.ptp(x_vals)) < 1e-4:
+            x_plane = float(x_vals.mean())
+            r_plane = float(radii.max())
+            ax.plot([x_plane, x_plane], [-r_plane, r_plane], color=col, linewidth=1.6)
+            continue
+
+        x_q = np.round(x_vals, 4)
+        uniq_x, inv = np.unique(x_q, return_inverse=True)
+        prof_r = np.zeros_like(uniq_x, dtype=float)
+        np.maximum.at(prof_r, inv, radii)
+        order = np.argsort(uniq_x)
+        xs = uniq_x[order]
+        rs = prof_r[order]
+        ax.fill_between(
+            xs,
+            -rs,
+            rs,
+            color=col,
+            alpha=0.72,
+            edgecolor=col,
+            linewidth=0.6,
+        )
+    return r_max
+
+
 def export_cad_views_png(
     zone_meshes: dict[str, ZoneMesh],
     verification_report: VerificationReport,
@@ -283,7 +347,9 @@ def export_cad_views_png(
 
     # Panel 2: Side Elevation X-Y with .ork overlay
     ax_side = fig.add_subplot(gs[0, 1])
-    _draw_projection_panel(ax_side, primary_meshes, axes_idx=(0, 1))
+    is_one_sided = bmin[1] >= -1e-4 and bmax[1] > 0.0
+    r_max_side = _draw_side_elevation_panel(ax_side, primary_meshes, is_one_sided)
+    ax_side.axhline(0.0, color="#64748b", linestyle=":", linewidth=0.8, zorder=1)
     if rocket is not None:
         _draw_ork_meridian_overlay(ax_side, rocket)
         ax_side.legend(loc="upper right", fontsize=8, framealpha=0.6)
@@ -291,8 +357,12 @@ def export_cad_views_png(
     span_yz = max(0.06, 0.65 * max(bmax[1] - bmin[1], bmax[2] - bmin[2]))
     cy = 0.5 * (bmin[1] + bmax[1])
     ax_side.set_xlim(bmin[0] - pad_x, bmax[0] + pad_x)
-    ax_side.set_ylim(cy - span_yz, cy + span_yz)
-    _style_2d_axis(ax_side, "Side Elevation (X-Y) — CAD vs .ork Overlay", "Axial X [m]", "Y [m]")
+    if is_one_sided:
+        y_pad = max(0.08, 1.18 * r_max_side)
+        ax_side.set_ylim(-y_pad, y_pad)
+    else:
+        ax_side.set_ylim(cy - span_yz, cy + span_yz)
+    _style_2d_axis(ax_side, "Side Elevation (X-Y): CAD vs .ork Overlay", "Axial X [m]", "Y [m]")
 
     # Panel 3: Tail / Axial Y-Z
     ax_axial = fig.add_subplot(gs[1, 0])
@@ -353,7 +423,7 @@ def export_cad_views_png(
     )
 
     fig.suptitle(
-        f"ork2cfd CAD Verification Sheet — {model_name} "
+        f"ork2cfd CAD Verification Sheet: {model_name} "
         f"(Status: {verification_report.overall_status})",
         color="#f8fafc",
         fontsize=13,

@@ -134,6 +134,21 @@ def detect_system_hardware() -> SystemHardware:
     )
 
 
+def _supports_bilateral_half_symmetry(rocket: RocketModel) -> bool:
+    """Return True if all non-canted fin sets mirror across the z=0 (XY) plane."""
+    if rocket.has_cant:
+        return False
+    for fin in rocket.all_fins:
+        if fin.fin_count <= 0 or fin.span <= 0.0:
+            continue
+        step = 360.0 / fin.fin_count
+        # Blade set {rotation_deg + k*step} mirrors under theta -> -theta iff (2*rot) % step == 0
+        rem = (2.0 * fin.rotation_deg) % step
+        if min(rem, step - rem) > 1.0:
+            return False
+    return True
+
+
 def recommend_resources(
     *,
     hardware: SystemHardware | None = None,
@@ -146,6 +161,15 @@ def recommend_resources(
     ram_limit_gb: float | None = None,
 ) -> ResourceRecommendation:
     """Compute RAM-safe MPI core count, max cell cap, mesh preset, and y+ recommendations."""
+    import math
+
+    if not math.isfinite(mach) or not math.isfinite(aoa_deg):
+        raise ValueError("Mach and AoA must be finite numbers.")
+    if ram_limit_gb is not None and (not math.isfinite(ram_limit_gb) or float(ram_limit_gb) <= 0.0):
+        raise ValueError(f"RAM limit must be positive and finite, got {ram_limit_gb!r}.")
+    if requested_cores is not None and int(requested_cores) < 1:
+        raise ValueError(f"Requested cores must be >= 1, got {requested_cores!r}.")
+
     hw = hardware or detect_system_hardware()
 
     rec_ram = round(
@@ -191,9 +215,7 @@ def recommend_resources(
     if rocket is not None:
         if abs(aoa_deg) < 1e-6 and rocket.rotational_symmetry_order >= 2:
             rec_mode = DomainMode.SYMMETRY_SECTOR
-        elif abs(aoa_deg) >= 1e-6 and (
-            rocket.has_sector_mirror_symmetry or rocket.rotational_symmetry_order % 2 == 0
-        ):
+        elif abs(aoa_deg) >= 1e-6 and _supports_bilateral_half_symmetry(rocket):
             rec_mode = DomainMode.SYMMETRY_HALF
         else:
             rec_mode = DomainMode.FLUID_DOMAIN

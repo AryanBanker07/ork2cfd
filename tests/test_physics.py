@@ -73,9 +73,9 @@ def test_regime_classification_and_solver_selection(synthetic_ork_file: Path) ->
 
     rec_sup_mod = recommend_solver(rocket, FlightCondition(mach=1.75))
     assert rec_sup_mod.regime == FlowRegime.SUPERSONIC
-    assert rec_sup_mod.solver_type == "pressure-based"
+    assert rec_sup_mod.solver_type == "density-based"
     assert rec_sup_mod.energy_enabled is True
-    assert rec_sup_mod.courant_number == pytest.approx(5.0)
+    assert rec_sup_mod.courant_number == pytest.approx(2.0)
 
     rec_sup = recommend_solver(rocket, FlightCondition(mach=2.5))
     assert rec_sup.solver_type == "density-based"
@@ -150,3 +150,45 @@ def test_hardware_detection_and_resource_recommendations(synthetic_ork_file: Pat
     assert rec_ht.exceeds_ram_budget is True
     assert any("physical CPU cores" in w for w in rec_ht.warnings)
     assert any("exceeds allotted budget" in w for w in rec_ht.warnings)
+
+
+def test_wave3_atmosphere_mesosphere_mach_cone_and_cant_aoa_resources(tmp_path: Path) -> None:
+    from tests.conftest import make_synthetic_ork_xml
+
+    # 1. Mesosphere ISA above 50 km stays physically monotone and finite; non-finite raises
+    a50 = compute_atmosphere(50_000.0)
+    a70 = compute_atmosphere(70_000.0)
+    assert 0.0 < a70.pressure_pa < a50.pressure_pa
+    assert 150.0 < a70.temperature_k < 275.0
+    with pytest.raises(ValueError):
+        compute_atmosphere(float("nan"))
+
+    # 2. M=1.25 Mach cone uses actual downstream boundary (1 + 10) * L instead of hardcoded 6*L
+    p_cant = tmp_path / "cant.ork"
+    p_cant.write_text(make_synthetic_ork_xml(cant_deg=2.0), encoding="utf-8")
+    rkt_cant = parse_ork_file(p_cant)
+    rec_125 = recommend_solver(rkt_cant, FlightCondition(mach=1.25))
+    assert rec_125.recommended_radial_L > 10.0
+
+    # 3. Canted fins at AoA != 0 must fall back to FLUID_DOMAIN instead of SYMMETRY_HALF
+    res_cant_aoa = recommend_resources(
+        hardware=SystemHardware(
+            total_ram_gb=16.0, available_ram_gb=12.0, physical_cores=8, logical_threads=16
+        ),
+        rocket=rkt_cant,
+        mach=0.8,
+        aoa_deg=4.0,
+    )
+    assert res_cant_aoa.recommended_domain_mode == DomainMode.FLUID_DOMAIN
+    with pytest.raises(ValueError):
+        recommend_resources(ram_limit_gb=-2.0)
+
+    # 4. Sector fallback cell estimate aligns when rotational_symmetry_order == 1
+    p_ellip = tmp_path / "ellip.ork"
+    p_ellip.write_text(make_synthetic_ork_xml(fin_tag="ellipticalfinset"), encoding="utf-8")
+    rkt_el = parse_ork_file(p_ellip)
+    bl_trap_s = compute_boundary_layer(
+        parse_ork_file(tmp_path / "cant.ork"), FlightCondition(mach=0.8)
+    )
+    bl_el = compute_boundary_layer(rkt_el, FlightCondition(mach=0.8))
+    assert bl_el.estimated_cell_count > 25_000 and bl_trap_s.estimated_cell_count > 25_000

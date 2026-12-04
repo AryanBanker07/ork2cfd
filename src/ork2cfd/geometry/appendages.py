@@ -34,9 +34,10 @@ def build_appendage_solids_mm(
                     body_r = rocket.radius_at_x(x_m) * SCALE_M_TO_MM
                     if body_r <= 0.5:
                         continue
-                    y_start = max(0.5, body_r - embed_mm)
+                    y_sagitta = math.sqrt(max(0.0, body_r * body_r - r_cyl * r_cyl)) - embed_mm
+                    y_start = max(0.5, min(body_r - embed_mm, y_sagitta))
                     ax = gp_Ax2(gp_Pnt(x_mm, y_start, 0.0), gp_Dir(0.0, 1.0, 0.0))
-                    btn = BRepPrimAPI_MakeCylinder(ax, r_cyl, h_mm + embed_mm).Shape()
+                    btn = BRepPrimAPI_MakeCylinder(ax, r_cyl, body_r + h_mm - y_start).Shape()
                     if abs(rb.angle_deg) > 1e-4:
                         trsf = gp_Trsf()
                         trsf.SetRotation(axis_x, math.radians(rb.angle_deg))

@@ -19,3 +19,7 @@ class GeometryValidationError(Ork2CfdError):
 
 class AnsysError(Ork2CfdError):
     """Raised when ANSYS script generation, Workbench execution, or Fluent launching fails."""
+
+
+class WorkFileError(Ork2CfdError):
+    """Raised when an ork2cfd project (.work) file cannot be read, parsed, or saved."""

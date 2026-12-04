@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import threading
 import time
 import tkinter as tk
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
 
+from ..ansys.ansys_gradients import generate_ansys_gradient_images
 from ..ansys.detector import AnsysInstallation, select_best_installation
 from ..ansys.fluent_launcher import (
     find_solved_files,
@@ -25,7 +27,15 @@ from ..ansys.fluent_launcher import (
 )
 from ..ansys.mesh_convergence import run_mesh_convergence_blocking
 from ..ansys.next_steps import build_ansys_next_steps_markdown, build_ansys_next_steps_summary
+from ..ansys.post_plots import find_post_images, generate_post_images
+from ..ansys.report_pdf import (
+    find_all_runs_pdf_report,
+    find_run_pdf_report,
+    generate_all_runs_pdf_report,
+    generate_run_pdf_report,
+)
 from ..ansys.script_generator import _symmetry_multiplier
+from ..ansys.sweep_video import find_sweep_videos, generate_sweep_videos
 from ..models.cfd import (
     DEFAULT_SOLVER_ITERATIONS,
     BoiConfig,
@@ -43,17 +53,32 @@ from ..models.cfd import (
 from ..models.results import CfdMachPoint, CfdSolveResult, PackageResult
 from ..models.rocket import FinCrossSection, RocketModel
 from ..optimize import (
+    FLUTTER_FORMULA_DISPLAY,
     FinOptimizationConfig,
     FinOptimizationResult,
     SimEvaluation,
+    default_bounds_for_fin,
+    resolve_target_fin,
     run_fin_optimization,
 )
 from ..parser.ork_parser import parse_ork_file
 from ..physics.boundary_layer import compute_boundary_layer
 from ..physics.regime import recommend_solver
 from ..physics.resources import ResourceRecommendation, detect_system_hardware, recommend_resources
-from ..pipeline import run_pipeline, sanitize_stem
+from ..pipeline import package_matches_config, run_pipeline, sanitize_stem
+from ..run_log import get_run_log
+from ..workfile import (
+    FinOptProjectSettings,
+    LastRunSummary,
+    UiProjectSettings,
+    WorkProject,
+    is_work_file,
+    load_work_file,
+    save_work_file,
+)
+from .log_viewer import BugLogViewerWindow
 from .opt_canvas import OptimizationPlotCanvas
+from .post_canvas import PostPlotCanvas
 from .preview_canvas import PreviewCanvas
 from .progress_tracker import ProgressSnapshot, WorkflowProgressTracker, format_elapsed
 from .widgets import (
@@ -63,6 +88,27 @@ from .widgets import (
     add_labeled_combo,
     add_labeled_entry,
 )
+
+
+def _parse_finite_float(raw: str, default: float) -> float:
+    """Parse a finite floating-point number cleanly, returning `default` on invalid/NaN/inf."""
+    try:
+        val = float(raw.strip())
+    except (ValueError, OverflowError):
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _parse_pos_int(raw: str, default: int, minimum: int = 1) -> int:
+    """Parse a finite positive integer >= `minimum`, returning `default` on invalid/NaN/inf."""
+    try:
+        fval = float(raw.strip())
+        if not math.isfinite(fval):
+            return default
+        return max(minimum, int(fval))
+    except (ValueError, OverflowError):
+        return default
+
 
 _SPINNER_FRAMES = ("◐", "◓", "◑", "◒")
 
@@ -88,10 +134,18 @@ _PHASE_COLORS: dict[str, tuple[str, str, str, str]] = {
 class Ork2CfdApp(ctk.CTk):
     """Simple, responsive desktop GUI bundling STEP, ANSYS scripts, and .wbpj generation."""
 
-    def __init__(self, initial_ork: Path | None = None) -> None:
+    def __init__(
+        self,
+        initial_ork: Path | None = None,
+        initial_work: Path | None = None,
+    ) -> None:
         super().__init__()
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
+
+        self._run_log = get_run_log()
+        self._run_log.install_exception_hooks()
+        self.report_callback_exception = self._handle_tk_exception  # type: ignore[assignment]
 
         self._base_title = "ork2cfd — OpenRocket to ANSYS Fluent CFD Converter"
         self.title(self._base_title)
@@ -102,6 +156,8 @@ class Ork2CfdApp(ctk.CTk):
         self._last_result: PackageResult | None = None
         self._last_cfd_result: CfdSolveResult | None = None
         self._last_opt_result: FinOptimizationResult | None = None
+        self._current_work_path: Path | None = None
+        self._log_viewer_win: BugLogViewerWindow | None = None
         self._ansys_install: AnsysInstallation | None = select_best_installation()
         self._is_running = False
         self._info_icons: list[InfoIcon] = []
@@ -114,12 +170,28 @@ class Ork2CfdApp(ctk.CTk):
         self._spinner_idx = 0
         self._stage_pills: list[ctk.CTkLabel] = []
         self._rendered_stage_labels: tuple[str, ...] = ()
+        self._auto_out_dir: str | None = None
 
         self._init_vars()
         self._build_layout()
 
-        if initial_ork is not None and initial_ork.exists():
-            self._load_ork(initial_ork)
+        self.bind("<Control-o>", lambda _e: self._browse_work())
+        self.bind("<Control-s>", lambda _e: self._save_work())
+        self.bind("<Control-Shift-S>", lambda _e: self._save_work_as())
+        self.bind("<Control-l>", lambda _e: self._open_log_viewer())
+
+        self._run_log.info(
+            "gui",
+            f"GUI started (session log: {self._run_log.session_log_path.name})",
+        )
+
+        if initial_work is not None and initial_work.exists():
+            self._load_work(initial_work)
+        elif initial_ork is not None and initial_ork.exists():
+            if is_work_file(initial_ork):
+                self._load_work(initial_ork)
+            else:
+                self._load_ork(initial_ork)
 
     def _init_vars(self) -> None:
         self.var_ork_path = ctk.StringVar(value="")
@@ -158,7 +230,10 @@ class Ork2CfdApp(ctk.CTk):
         self.var_wbpj = ctk.BooleanVar(value=self._ansys_install is not None)
         self.var_wbpz = ctk.BooleanVar(value=False)
         self.var_auto_cfd = ctk.BooleanVar(value=False)
+        self.var_sweep_videos = ctk.BooleanVar(value=False)
         self.var_result_mach = ctk.StringVar(value="—")
+        self.var_post_plot_type = ctk.StringVar(value="2×2 Summary")
+        self._post_images: dict[str, Path] = {}
         self.var_dark = ctk.BooleanVar(value=True)
 
         self.var_opt_target = ctk.StringVar(value="Booster Stage Fins")
@@ -170,13 +245,111 @@ class Ork2CfdApp(ctk.CTk):
         self.var_opt_min_sm = ctk.StringVar(value="2.0")
         self.var_opt_min_flutter_fos = ctk.StringVar(value="2.0")
         self.var_opt_shear_modulus_gpa = ctk.StringVar(value="15.0")
+        self._opt_flutter_mode_label_to_key: dict[str, str] = {
+            "Swept Centroid (ε = Cx/cr − 0.25)": "swept_centroid",
+            "Symmetric (ε = 0.25)": "symmetric",
+        }
+        self._opt_flutter_mode_key_to_label: dict[str, str] = {
+            v: k for k, v in self._opt_flutter_mode_label_to_key.items()
+        }
+        self.var_opt_flutter_epsilon_mode = ctk.StringVar(
+            value="Swept Centroid (ε = Cx/cr − 0.25)"
+        )
+        self.var_opt_max_taper = ctk.StringVar(value="1.0")
+        self.var_opt_max_overhang_mm = ctk.StringVar(value="")
         self.var_opt_verify = ctk.BooleanVar(value=True)
         self.var_opt_dry_run = ctk.BooleanVar(value=False)
+        self.var_opt_analytic_preopt = ctk.BooleanVar(value=True)
+        self.var_opt_analytic_only_cfd = ctk.BooleanVar(value=False)
         self.var_opt_param_root = ctk.BooleanVar(value=True)
         self.var_opt_param_tip = ctk.BooleanVar(value=True)
         self.var_opt_param_span = ctk.BooleanVar(value=True)
         self.var_opt_param_sweep = ctk.BooleanVar(value=True)
+        self.var_opt_param_thickness = ctk.BooleanVar(value=True)
         self.var_opt_param_cross_section = ctk.BooleanVar(value=False)
+        self.var_opt_min_root = ctk.StringVar(value="")
+        self.var_opt_max_root = ctk.StringVar(value="")
+        self.var_opt_min_tip = ctk.StringVar(value="")
+        self.var_opt_max_tip = ctk.StringVar(value="")
+        self.var_opt_min_span = ctk.StringVar(value="")
+        self.var_opt_max_span = ctk.StringVar(value="")
+        self.var_opt_min_sweep = ctk.StringVar(value="")
+        self.var_opt_max_sweep = ctk.StringVar(value="")
+        self.var_opt_min_thick = ctk.StringVar(value="")
+        self.var_opt_max_thick = ctk.StringVar(value="")
+        self._auto_opt_bounds: dict[str, tuple[str, str]] = {}
+        self._opt_bound_specs = (
+            (
+                "root_chord",
+                "Root Chord",
+                self.var_opt_param_root,
+                self.var_opt_min_root,
+                self.var_opt_max_root,
+                "mm",
+                1000.0,
+                ".1f",
+                21.0,
+                2500.0,
+                "min_root_chord_m",
+                "max_root_chord_m",
+            ),
+            (
+                "tip_chord",
+                "Tip Chord",
+                self.var_opt_param_tip,
+                self.var_opt_min_tip,
+                self.var_opt_max_tip,
+                "mm",
+                1000.0,
+                ".1f",
+                15.0,
+                2500.0,
+                "min_tip_chord_m",
+                "max_tip_chord_m",
+            ),
+            (
+                "span",
+                "Span (Height)",
+                self.var_opt_param_span,
+                self.var_opt_min_span,
+                self.var_opt_max_span,
+                "mm",
+                1000.0,
+                ".1f",
+                21.0,
+                2000.0,
+                "min_span_m",
+                "max_span_m",
+            ),
+            (
+                "sweep_angle_deg",
+                "Sweep Angle",
+                self.var_opt_param_sweep,
+                self.var_opt_min_sweep,
+                self.var_opt_max_sweep,
+                "°",
+                1.0,
+                ".1f",
+                -15.0,
+                75.0,
+                "min_sweep_angle_deg",
+                "max_sweep_angle_deg",
+            ),
+            (
+                "thickness",
+                "Fin Thickness",
+                self.var_opt_param_thickness,
+                self.var_opt_min_thick,
+                self.var_opt_max_thick,
+                "mm",
+                1000.0,
+                ".2f",
+                0.5,
+                50.0,
+                "min_thickness_m",
+                "max_thickness_m",
+            ),
+        )
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(0, weight=0, minsize=475)
@@ -194,9 +367,52 @@ class Ork2CfdApp(ctk.CTk):
             anchor="w",
         ).grid(row=0, column=0, padx=10, pady=8, sticky="w")
 
+        hdr_actions = ctk.CTkFrame(header, fg_color="transparent")
+        hdr_actions.grid(row=0, column=1, padx=(0, 6), pady=6, sticky="e")
+
+        ctk.CTkButton(
+            hdr_actions,
+            text="Open .work",
+            width=84,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color="#1d4ed8",
+            command=self._browse_work,
+        ).grid(row=0, column=0, padx=3)
+
+        ctk.CTkButton(
+            hdr_actions,
+            text="Save .work",
+            width=82,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color="#0f766e",
+            command=self._save_work,
+        ).grid(row=0, column=1, padx=3)
+
+        ctk.CTkButton(
+            hdr_actions,
+            text="Save As...",
+            width=74,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color="#334155",
+            command=self._save_work_as,
+        ).grid(row=0, column=2, padx=3)
+
+        ctk.CTkButton(
+            hdr_actions,
+            text="Bug / Run Log",
+            width=96,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color="#6d28d9",
+            command=self._open_log_viewer,
+        ).grid(row=0, column=3, padx=(3, 8))
+
         ctk.CTkSwitch(
             header, text="Dark Mode", variable=self.var_dark, command=self._toggle_theme
-        ).grid(row=0, column=1, padx=12, pady=8, sticky="e")
+        ).grid(row=0, column=2, padx=12, pady=8, sticky="e")
 
         # Left column: scrollable settings
         left = ctk.CTkScrollableFrame(self, width=465)
@@ -221,14 +437,110 @@ class Ork2CfdApp(ctk.CTk):
         self.viz_tabs = ctk.CTkTabview(right, corner_radius=8)
         self.viz_tabs.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
         tab_prev = self.viz_tabs.add("Rocket & Domain Preview")
+        tab_post = self.viz_tabs.add("CFD Post-Processing")
         tab_opt = self.viz_tabs.add("Fin Optimization Plots")
         tab_prev.grid_rowconfigure(0, weight=1)
         tab_prev.grid_columnconfigure(0, weight=1)
+        tab_post.grid_rowconfigure(1, weight=0)
+        tab_post.grid_rowconfigure(2, weight=1)
+        tab_post.grid_columnconfigure(0, weight=1)
         tab_opt.grid_rowconfigure(1, weight=1)
         tab_opt.grid_columnconfigure(0, weight=1)
 
         self.preview = PreviewCanvas(tab_prev, dark=True)
         self.preview.grid(row=0, column=0, sticky="nsew")
+
+        post_bar = ctk.CTkFrame(tab_post, fg_color="transparent")
+        post_bar.grid(row=0, column=0, padx=6, pady=(2, 2), sticky="ew")
+        post_bar.grid_columnconfigure(0, weight=1)
+
+        self.seg_post_plot = ctk.CTkSegmentedButton(
+            post_bar,
+            values=[
+                "2×2 Summary",
+                "Mach",
+                "Pressure",
+                "Velocity",
+                "∇P (ANSYS)",
+                "∇V (ANSYS)",
+            ],
+            variable=self.var_post_plot_type,
+            command=self._on_post_plot_type_change,
+        )
+        self.seg_post_plot.grid(row=0, column=0, sticky="w")
+
+        post_actions = ctk.CTkFrame(tab_post, fg_color="transparent")
+        post_actions.grid(row=1, column=0, padx=6, pady=(0, 4), sticky="ew")
+
+        self.btn_post_generate = ctk.CTkButton(
+            post_actions,
+            text="Generate Plots",
+            width=102,
+            height=24,
+            state="disabled",
+            fg_color="#0f766e",
+            command=self._on_generate_post_plots,
+        )
+        self.btn_post_generate.grid(row=0, column=0, padx=(0, 3))
+
+        self.btn_ansys_gradients = ctk.CTkButton(
+            post_actions,
+            text="ANSYS Gradients",
+            width=112,
+            height=24,
+            state="disabled",
+            fg_color="#b45309",
+            command=self._on_generate_ansys_gradients,
+        )
+        self.btn_ansys_gradients.grid(row=0, column=1, padx=3)
+
+        self.btn_sweep_videos = ctk.CTkButton(
+            post_actions,
+            text="Sweep Videos (270f)",
+            width=130,
+            height=24,
+            state="disabled",
+            fg_color="#6d28d9",
+            command=self._on_generate_sweep_videos,
+        )
+        self.btn_sweep_videos.grid(row=0, column=2, padx=3)
+
+        self.btn_post_open_png = ctk.CTkButton(
+            post_actions,
+            text="Open PNG",
+            width=76,
+            height=24,
+            state="disabled",
+            fg_color="#0369a1",
+            command=self._on_open_post_png,
+        )
+        self.btn_post_open_png.grid(row=0, column=3, padx=3)
+
+        self.btn_open_pdf = ctk.CTkButton(
+            post_actions,
+            text="Open Run PDF",
+            width=96,
+            height=24,
+            state="disabled",
+            fg_color="#dc2626",
+            command=self._on_open_run_pdf,
+        )
+        self.btn_open_pdf.grid(row=0, column=4, padx=3)
+
+        has_default_outputs = (Path.cwd() / "outputs").is_dir()
+        self.btn_open_all_runs_pdf = ctk.CTkButton(
+            post_actions,
+            text="All-Runs PDF",
+            width=96,
+            height=24,
+            state="normal" if has_default_outputs else "disabled",
+            fg_color="#991b1b",
+            command=self._on_open_all_runs_pdf,
+        )
+        self.btn_open_all_runs_pdf.grid(row=0, column=5, padx=(3, 0))
+
+        self.post_canvas = PostPlotCanvas(tab_post, dark=True)
+        self.post_canvas.grid(row=2, column=0, sticky="nsew")
 
         opt_bar = ctk.CTkFrame(tab_opt, fg_color="transparent")
         opt_bar.grid(row=0, column=0, padx=6, pady=(2, 4), sticky="ew")
@@ -423,6 +735,32 @@ class Ork2CfdApp(ctk.CTk):
             text_color=("#475569", "#94a3b8"),
             anchor="w",
         ).grid(row=0, column=0, sticky="w")
+        self.btn_bug_log = ctk.CTkButton(
+            log_hdr,
+            text="Bug / Run Log",
+            width=90,
+            height=20,
+            corner_radius=5,
+            font=ctk.CTkFont(size=10),
+            fg_color=("#ede9fe", "#3b0764"),
+            hover_color=("#ddd6fe", "#581c87"),
+            text_color=("#5b21b6", "#e9d5ff"),
+            command=self._open_log_viewer,
+        )
+        self.btn_bug_log.grid(row=0, column=1, padx=(0, 4), sticky="e")
+        self.btn_export_debug = ctk.CTkButton(
+            log_hdr,
+            text="Export Debug",
+            width=84,
+            height=20,
+            corner_radius=5,
+            font=ctk.CTkFont(size=10),
+            fg_color=("#e0f2fe", "#0c4a6e"),
+            hover_color=("#bae6fd", "#075985"),
+            text_color=("#0369a1", "#bae6fd"),
+            command=self._export_debug_bundle,
+        )
+        self.btn_export_debug.grid(row=0, column=2, padx=(0, 4), sticky="e")
         self.btn_clear_log = ctk.CTkButton(
             log_hdr,
             text="Clear Log",
@@ -435,7 +773,7 @@ class Ork2CfdApp(ctk.CTk):
             text_color=("#334155", "#cbd5e1"),
             command=self._clear_log,
         )
-        self.btn_clear_log.grid(row=0, column=1, sticky="e")
+        self.btn_clear_log.grid(row=0, column=3, sticky="e")
 
         self.log_box = ctk.CTkTextbox(
             bottom, height=96, font=ctk.CTkFont(family="Consolas", size=11)
@@ -714,6 +1052,10 @@ class Ork2CfdApp(ctk.CTk):
             help_key="deliv_auto_cfd", command=self._sync_generate_button_label,
             icon_registry=self._info_icons,
         )
+        add_labeled_checkbox(
+            card.body, 7, 0, "Auto-Generate Sweep Videos (Vel/P/ρ)", self.var_sweep_videos,
+            help_key="deliv_sweep_videos", icon_registry=self._info_icons,
+        )
 
     def _on_export_preset_change(self, value: str) -> None:
         self.var_export_preset.set(value)
@@ -867,6 +1209,7 @@ class Ork2CfdApp(ctk.CTk):
             "Target Fin Stage",
             ["Booster Stage Fins", "Sustainer (Stage 1)"],
             self.var_opt_target,
+            on_change=self._on_opt_target_change,
             help_key="opt_target_stage",
             icon_registry=self._info_icons,
         )
@@ -901,15 +1244,72 @@ class Ork2CfdApp(ctk.CTk):
             card.body,
             2,
             0,
-            "Fin Shear Modulus G (GPa)",
+            "Fin Shear Modulus G_E (GPa)",
             self.var_opt_shear_modulus_gpa,
             help_key="opt_shear_modulus",
             icon_registry=self._info_icons,
         )
-        add_labeled_checkbox(
+        self.cmb_opt_flutter_mode = add_labeled_combo(
             card.body,
             2,
             1,
+            "Flutter ε Mode",
+            list(self._opt_flutter_mode_label_to_key.keys()),
+            self.var_opt_flutter_epsilon_mode,
+            on_change=self._on_opt_flutter_mode_change,
+            help_key="opt_flutter_epsilon_mode",
+            icon_registry=self._info_icons,
+        )
+        add_labeled_entry(
+            card.body,
+            3,
+            0,
+            "Max Taper Ratio (ct/cr)",
+            self.var_opt_max_taper,
+            help_key="opt_max_taper_ratio",
+            icon_registry=self._info_icons,
+        )
+        add_labeled_entry(
+            card.body,
+            3,
+            1,
+            "Max Aft Overhang (mm)",
+            self.var_opt_max_overhang_mm,
+            help_key="opt_max_overhang",
+            icon_registry=self._info_icons,
+        )
+
+        flutter_banner = ctk.CTkFrame(
+            card.body,
+            fg_color=("#eff6ff", "#172554"),
+            border_width=1,
+            border_color=("#bfdbfe", "#1e40af"),
+            corner_radius=6,
+        )
+        flutter_banner.grid(row=4, column=0, columnspan=2, padx=4, pady=(4, 4), sticky="ew")
+        ctk.CTkLabel(
+            flutter_banner,
+            text="Updated Fin Flutter Formula (NACA TN 4197 / Bennett PoF #615)",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color=("#1e3a8a", "#93c5fd"),
+            anchor="w",
+        ).pack(fill="x", padx=8, pady=(5, 1))
+        self.lbl_opt_flutter_formula = ctk.CTkLabel(
+            flutter_banner,
+            text="",
+            justify="left",
+            anchor="w",
+            wraplength=400,
+            font=ctk.CTkFont(size=10),
+            text_color=("#1e293b", "#e2e8f0"),
+        )
+        self.lbl_opt_flutter_formula.pack(fill="x", padx=8, pady=(0, 5))
+        self._refresh_opt_flutter_notice()
+
+        add_labeled_checkbox(
+            card.body,
+            5,
+            0,
             "Final High-Res Verify",
             self.var_opt_verify,
             help_key="opt_verify_final",
@@ -917,59 +1317,121 @@ class Ork2CfdApp(ctk.CTk):
         )
         add_labeled_checkbox(
             card.body,
-            3,
-            0,
+            5,
+            1,
             "Fast Dry-Run (Analytic Proxy)",
             self.var_opt_dry_run,
             help_key="opt_dry_run",
             icon_registry=self._info_icons,
         )
+        add_labeled_checkbox(
+            card.body,
+            6,
+            0,
+            "OpenRocket / Analytic Pre-Search",
+            self.var_opt_analytic_preopt,
+            help_key="opt_preopt",
+            icon_registry=self._info_icons,
+        )
+        add_labeled_checkbox(
+            card.body,
+            6,
+            1,
+            "Analytic Proxy Only → Apply & Run CFD",
+            self.var_opt_analytic_only_cfd,
+            help_key="opt_analytic_only_cfd",
+            icon_registry=self._info_icons,
+        )
 
         param_hdr = ctk.CTkFrame(card.body, fg_color="transparent")
-        param_hdr.grid(row=4, column=0, columnspan=2, padx=4, pady=(6, 2), sticky="w")
+        param_hdr.grid(row=7, column=0, columnspan=2, padx=4, pady=(6, 2), sticky="ew")
         ctk.CTkLabel(
             param_hdr,
-            text="Parameters to Optimize",
+            text="Parameters & Bounds",
             font=ctk.CTkFont(size=11, weight="bold"),
             anchor="w",
         ).pack(side="left")
         param_icon = InfoIcon(param_hdr, help_key="opt_params")
         param_icon.pack(side="left", padx=(5, 0))
         self._info_icons.append(param_icon)
+        bounds_icon = InfoIcon(param_hdr, help_key="opt_bounds")
+        bounds_icon.pack(side="left", padx=(4, 0))
+        self._info_icons.append(bounds_icon)
+        ctk.CTkButton(
+            param_hdr,
+            text="Reset Auto",
+            width=76,
+            height=22,
+            font=ctk.CTkFont(size=10),
+            command=self._populate_opt_bounds,
+        ).pack(side="right")
 
         param_box = ctk.CTkFrame(card.body, fg_color="transparent")
-        param_box.grid(row=5, column=0, columnspan=2, padx=2, pady=(0, 4), sticky="ew")
-        param_box.grid_columnconfigure((0, 1), weight=1)
-        ctk.CTkCheckBox(
-            param_box,
-            text="Root Chord",
-            variable=self.var_opt_param_root,
-            command=self._refresh_opt_param_summary,
-        ).grid(row=0, column=0, padx=4, pady=2, sticky="w")
-        ctk.CTkCheckBox(
-            param_box,
-            text="Tip Chord",
-            variable=self.var_opt_param_tip,
-            command=self._refresh_opt_param_summary,
-        ).grid(row=0, column=1, padx=4, pady=2, sticky="w")
-        ctk.CTkCheckBox(
-            param_box,
-            text="Span (Height)",
-            variable=self.var_opt_param_span,
-            command=self._refresh_opt_param_summary,
-        ).grid(row=1, column=0, padx=4, pady=2, sticky="w")
-        ctk.CTkCheckBox(
-            param_box,
-            text="Sweep Angle",
-            variable=self.var_opt_param_sweep,
-            command=self._refresh_opt_param_summary,
-        ).grid(row=1, column=1, padx=4, pady=2, sticky="w")
+        param_box.grid(row=8, column=0, columnspan=2, padx=2, pady=(0, 4), sticky="ew")
+        param_box.grid_columnconfigure(0, weight=1)
+        param_box.grid_columnconfigure(1, minsize=68)
+        param_box.grid_columnconfigure(2, minsize=68)
+        param_box.grid_columnconfigure(3, minsize=30)
+
+        for hdr_col, hdr_txt, sticky in (
+            (0, "Parameter", "w"),
+            (1, "Min", "w"),
+            (2, "Max", "w"),
+            (3, "Unit", "w"),
+        ):
+            ctk.CTkLabel(
+                param_box,
+                text=hdr_txt,
+                font=ctk.CTkFont(size=10, weight="bold"),
+                text_color=("#475569", "#94a3b8"),
+            ).grid(row=0, column=hdr_col, padx=3, pady=(0, 2), sticky=sticky)
+
+        for row_idx, (
+            _key,
+            label,
+            active_var,
+            min_var,
+            max_var,
+            unit,
+            _scale,
+            _fmt,
+            _hmin,
+            _hmax,
+            _fmin,
+            _fmax,
+        ) in enumerate(self._opt_bound_specs, start=1):
+            ctk.CTkCheckBox(
+                param_box,
+                text=label,
+                variable=active_var,
+                command=self._refresh_opt_param_summary,
+            ).grid(row=row_idx, column=0, padx=4, pady=2, sticky="w")
+            ctk.CTkEntry(param_box, textvariable=min_var, width=64, height=24).grid(
+                row=row_idx, column=1, padx=3, pady=2, sticky="ew"
+            )
+            ctk.CTkEntry(param_box, textvariable=max_var, width=64, height=24).grid(
+                row=row_idx, column=2, padx=3, pady=2, sticky="ew"
+            )
+            ctk.CTkLabel(
+                param_box,
+                text=unit,
+                font=ctk.CTkFont(size=10),
+                text_color=("#475569", "#94a3b8"),
+            ).grid(row=row_idx, column=3, padx=(2, 4), pady=2, sticky="w")
+
         ctk.CTkCheckBox(
             param_box,
             text="Cross-Section (Airfoil / Double-Wedge / Rounded)",
             variable=self.var_opt_param_cross_section,
             command=self._refresh_opt_param_summary,
-        ).grid(row=2, column=0, columnspan=2, padx=4, pady=2, sticky="w")
+        ).grid(
+            row=len(self._opt_bound_specs) + 1,
+            column=0,
+            columnspan=4,
+            padx=4,
+            pady=(4, 2),
+            sticky="w",
+        )
 
         self.lbl_opt_params_summary = ctk.CTkLabel(
             card.body,
@@ -981,7 +1443,7 @@ class Ork2CfdApp(ctk.CTk):
             text_color=("#475569", "#94a3b8"),
         )
         self.lbl_opt_params_summary.grid(
-            row=6, column=0, columnspan=2, padx=4, pady=(2, 6), sticky="ew"
+            row=9, column=0, columnspan=2, padx=4, pady=(2, 6), sticky="ew"
         )
         self._refresh_opt_param_summary()
 
@@ -994,7 +1456,132 @@ class Ork2CfdApp(ctk.CTk):
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._on_optimize_fins,
         )
-        self.btn_optimize_fins_card.grid(row=7, column=0, columnspan=2, pady=(2, 0), sticky="ew")
+        self.btn_optimize_fins_card.grid(row=10, column=0, columnspan=2, pady=(2, 0), sticky="ew")
+
+    def _current_flutter_epsilon_mode(self) -> str:
+        return self._opt_flutter_mode_label_to_key.get(
+            self.var_opt_flutter_epsilon_mode.get(), "swept_centroid"
+        )
+
+    def _refresh_opt_flutter_notice(self) -> None:
+        if not hasattr(self, "lbl_opt_flutter_formula"):
+            return
+        mode = self._current_flutter_epsilon_mode()
+        eps_line = (
+            "Active ε = C_x/c_r − 0.25 (swept trapezoid centroid; replaces PoF #291 1.337 form)"
+            if mode == "swept_centroid"
+            else "Active ε = 0.25 (symmetric default, Y = 270.92 kPa; removes PoF #291 √2 bias)"
+        )
+        self.lbl_opt_flutter_formula.configure(
+            text=(
+                "V_f = a · √[G_E / ((Y·A³ / ((t/c_r)³·(A+2))) · ((λ+1)/2) · (P/P_o))],  "
+                "Y = 24·ε·k·P_o/π\n"
+                f"{eps_line}"
+            )
+        )
+
+    def _on_opt_flutter_mode_change(self, _value: str | None = None) -> None:
+        self._refresh_opt_flutter_notice()
+        self._populate_opt_bounds()
+
+    def _on_opt_target_change(self, _value: str | None = None) -> None:
+        self._populate_opt_bounds()
+
+    def _populate_opt_bounds(self) -> None:
+        rocket_eval = self._active_rocket() or self._rocket
+        if rocket_eval is None:
+            return
+        target_key = self._opt_target_label_to_key.get(self.var_opt_target.get(), "booster")
+        try:
+            _ids, _st, parent_comp, target_fin = resolve_target_fin(rocket_eval, target_key)
+        except Exception:
+            if self._rocket is None:
+                return
+            try:
+                _ids, _st, parent_comp, target_fin = resolve_target_fin(self._rocket, target_key)
+            except Exception:
+                return
+
+        temp_cfg = FinOptimizationConfig(
+            mach=max(0.05, _parse_finite_float(self.var_mach.get(), 0.80)),
+            altitude_m=_parse_finite_float(self.var_alt.get(), 500.0),
+            min_flutter_sf=max(0.0, _parse_finite_float(self.var_opt_min_flutter_fos.get(), 2.0)),
+            fin_shear_modulus_pa=(
+                max(0.05, _parse_finite_float(self.var_opt_shear_modulus_gpa.get(), 15.0)) * 1e9
+            ),
+            flutter_epsilon_mode=self._current_flutter_epsilon_mode(),
+        )
+        bounds = default_bounds_for_fin(target_fin, parent_comp, temp_cfg)
+        for (
+            key,
+            _lbl,
+            _pvar,
+            min_var,
+            max_var,
+            _u,
+            scale,
+            fmt,
+            _hmin,
+            _hmax,
+            _fmin,
+            _fmax,
+        ) in self._opt_bound_specs:
+            lo, hi = bounds.get_range(key)
+            lo_str = f"{lo * scale:{fmt}}"
+            hi_str = f"{hi * scale:{fmt}}"
+            min_var.set(lo_str)
+            max_var.set(hi_str)
+            self._auto_opt_bounds[key] = (lo_str, hi_str)
+
+    def _collect_manual_opt_bounds(self) -> dict[str, float | None]:
+        def _parse_bound(
+            raw: str, label: str, side: str, unit: str, hmin: float, hmax: float
+        ) -> float | None:
+            if not raw:
+                return None
+            try:
+                val = float(raw)
+            except ValueError as exc:
+                raise ValueError(f"{label} {side} must be a valid number.") from exc
+            if not math.isfinite(val):
+                raise ValueError(f"{label} {side} must be finite.")
+            if val < hmin or val > hmax:
+                raise ValueError(
+                    f"{label} {side} must be between {hmin:g} and {hmax:g} {unit}."
+                )
+            return val
+
+        overrides: dict[str, float | None] = {}
+        for (
+            key,
+            label,
+            _pvar,
+            min_var,
+            max_var,
+            unit,
+            scale,
+            _fmt,
+            hmin,
+            hmax,
+            min_field,
+            max_field,
+        ) in self._opt_bound_specs:
+            lo_raw = min_var.get().strip()
+            hi_raw = max_var.get().strip()
+            auto_lo, auto_hi = self._auto_opt_bounds.get(key, ("", ""))
+            val_lo = _parse_bound(lo_raw, label, "Min", unit, hmin, hmax)
+            val_hi = _parse_bound(hi_raw, label, "Max", unit, hmin, hmax)
+            if val_lo is not None and val_hi is not None and val_hi <= val_lo:
+                raise ValueError(
+                    f"{label} Max ({val_hi:g} {unit}) must be greater than Min ({val_lo:g} {unit})."
+                )
+            overrides[min_field] = (
+                None if (val_lo is None or lo_raw == auto_lo) else (val_lo / scale)
+            )
+            overrides[max_field] = (
+                None if (val_hi is None or hi_raw == auto_hi) else (val_hi / scale)
+            )
+        return overrides
 
     def _selected_opt_params(self) -> tuple[tuple[str, ...], tuple[FinCrossSection, ...]]:
         mapping = (
@@ -1002,6 +1589,7 @@ class Ork2CfdApp(ctk.CTk):
             ("tip_chord", self.var_opt_param_tip),
             ("span", self.var_opt_param_span),
             ("sweep_angle_deg", self.var_opt_param_sweep),
+            ("thickness", self.var_opt_param_thickness),
         )
         active_params = tuple(name for name, var in mapping if var.get())
         screen_cs: tuple[FinCrossSection, ...] = (
@@ -1021,6 +1609,7 @@ class Ork2CfdApp(ctk.CTk):
             ("tip_chord", "Tip"),
             ("span", "Span"),
             ("sweep_angle_deg", "Sweep"),
+            ("thickness", "Thickness"),
         )
         active_params, screen_cs = self._selected_opt_params()
         opt_names = [lbl for key, lbl in labels if key in active_params]
@@ -1029,7 +1618,6 @@ class Ork2CfdApp(ctk.CTk):
             opt_names.append("Cross-Section")
         else:
             locked_names.append("Cross-Section")
-        locked_names.append("Thickness")
 
         if not active_params and not screen_cs:
             self.lbl_opt_params_summary.configure(
@@ -1037,8 +1625,10 @@ class Ork2CfdApp(ctk.CTk):
                 text_color=("#dc2626", "#f87171"),
             )
             return
+        opt_str = ", ".join(opt_names) if opt_names else "none"
+        locked_str = ", ".join(locked_names) if locked_names else "none"
         self.lbl_opt_params_summary.configure(
-            text=f"Optimizing: {', '.join(opt_names)}  |  Locked: {', '.join(locked_names)}",
+            text=f"Optimizing: {opt_str}  |  Locked: {locked_str}",
             text_color=("#475569", "#94a3b8"),
         )
 
@@ -1127,6 +1717,7 @@ class Ork2CfdApp(ctk.CTk):
         dark = self.var_dark.get()
         ctk.set_appearance_mode("dark" if dark else "light")
         self.preview.set_theme(dark)
+        self.post_canvas.set_theme(dark)
         self.opt_canvas.set_theme(dark)
         self.lbl_next_steps.configure(
             text_color=("#cbd5e1" if dark else "#1e293b"),
@@ -1150,6 +1741,7 @@ class Ork2CfdApp(ctk.CTk):
     def _browse_out_dir(self) -> None:
         path = filedialog.askdirectory(title="Select CFD Package Output Folder")
         if path:
+            self._auto_out_dir = None
             self.var_out_dir.set(path)
             self._refresh_cfd_results_from_dir(Path(path))
 
@@ -1164,6 +1756,7 @@ class Ork2CfdApp(ctk.CTk):
     def _on_stage_change(self, _value: str | None = None) -> None:
         self._update_rocket_summary()
         self._refresh_calculations()
+        self._populate_opt_bounds()
 
     def _update_rocket_summary(self) -> None:
         active = self._active_rocket()
@@ -1197,14 +1790,20 @@ class Ork2CfdApp(ctk.CTk):
         try:
             rocket = parse_ork_file(ork_path)
         except Exception as exc:
+            self._run_log.log_exception("gui.load_ork", f"Failed to parse {ork_path.name}", exc)
             self._append_log(f"[ERROR] Failed to parse {ork_path.name}: {exc}")
             return
+
+        self._run_log.set_context(ork_file=ork_path)
 
         self._rocket = rocket
         self.var_ork_path.set(str(ork_path))
         stem = sanitize_stem(rocket.name)
-        if not self.var_out_dir.get():
-            self.var_out_dir.set(str(ork_path.parent / f"{stem}_cfd"))
+        default_out = str(ork_path.parent / f"{stem}_cfd")
+        cur_out = self.var_out_dir.get().strip()
+        if not cur_out or cur_out == self._auto_out_dir:
+            self.var_out_dir.set(default_out)
+            self._auto_out_dir = default_out
 
         label_map: dict[str, str] = {}
         if rocket.is_multistage:
@@ -1260,22 +1859,17 @@ class Ork2CfdApp(ctk.CTk):
         for w in rocket.warnings:
             self._append_log(f"[WARN] {w}")
         self._refresh_calculations()
+        self._populate_opt_bounds()
         out_str = self.var_out_dir.get().strip()
         if out_str and Path(out_str).exists():
             self._refresh_cfd_results_from_dir(Path(out_str))
 
     def _collect_config(self) -> PipelineConfig:
         def _flt(var: ctk.StringVar, default: float) -> float:
-            try:
-                return float(var.get().strip())
-            except ValueError:
-                return default
+            return _parse_finite_float(var.get(), default)
 
         def _int(var: ctk.StringVar, default: int) -> int:
-            try:
-                return max(1, int(float(var.get().strip())))
-            except ValueError:
-                return default
+            return _parse_pos_int(var.get(), default, minimum=1)
 
         default_hw_rec = recommend_resources(hardware=self._hw)
         ram_limit = max(1.5, _flt(self.var_ram_limit_gb, default_hw_rec.recommended_ram_limit_gb))
@@ -1323,6 +1917,7 @@ class Ork2CfdApp(ctk.CTk):
             build_wbpj=self.var_wbpj.get(),
             archive_wbpz=self.var_wbpz.get(),
             auto_run_cfd=self.var_auto_cfd.get(),
+            generate_sweep_videos=self.var_sweep_videos.get(),
         )
         mesh_convergence = MeshConvergenceConfig(
             enabled=self.var_mesh_conv.get(),
@@ -1395,10 +1990,7 @@ class Ork2CfdApp(ctk.CTk):
         active = self._active_rocket()
         if active is None:
             rec_idle = recommend_resources(hardware=self._hw)
-            try:
-                c_val = max(1, int(float(self.var_cores.get().strip())))
-            except ValueError:
-                c_val = rec_idle.recommended_cores
+            c_val = _parse_pos_int(self.var_cores.get(), rec_idle.recommended_cores, minimum=1)
             self._update_hw_label(rec_idle, c_val)
             return
         cfg = self._collect_config()
@@ -1526,12 +2118,16 @@ class Ork2CfdApp(ctk.CTk):
             self._safe_after(0, self._on_error, exc)
 
     def _on_progress(self, msg: str, frac: float) -> None:
+        if not self.winfo_exists():
+            return
         snap = self._tracker.on_pipeline_progress(msg, frac)
         self._apply_progress_snapshot(snap)
         if snap.should_log and snap.log_line:
             self._append_log(snap.log_line)
 
     def _on_fluent_line(self, line: str) -> None:
+        if not self.winfo_exists():
+            return
         snap = self._tracker.on_fluent_line(line)
         if snap is None:
             return
@@ -1540,11 +2136,14 @@ class Ork2CfdApp(ctk.CTk):
             self._append_log(snap.log_line)
 
     def _on_complete(self, res: PackageResult) -> None:
+        if not self.winfo_exists():
+            return
         self._is_running = False
         self._stop_activity_ticker()
         self._last_result = res
         self.btn_generate.configure(state="normal")
         self._sync_generate_button_label()
+        self.btn_solve_cfd.configure(text="Run CFD & Compute Cd")
         if self._rocket is not None:
             self.btn_optimize_fins.configure(state="normal")
             self.btn_optimize_fins_card.configure(state="normal")
@@ -1604,6 +2203,10 @@ class Ork2CfdApp(ctk.CTk):
             self._append_log(f"[OK] Workbench: {res.wbpj_path.name}")
         if res.wbpz_path:
             self._append_log(f"[OK] Archive: {res.wbpz_path.name}")
+        if res.work_file_path:
+            self._append_log(f"[OK] Project .work: {res.work_file_path.name}")
+        if res.run_log_path:
+            self._append_log(f"[INFO] Run Log: {res.run_log_path.name}")
         if res.cfd_result is not None:
             for r in res.cfd_result.runs:
                 self._append_log(
@@ -1620,6 +2223,7 @@ class Ork2CfdApp(ctk.CTk):
                     f"Finest L{mc.finest_level}{gci_s}"
                 )
             self._display_cfd_result(res.cfd_result)
+            self._refresh_post_plots(res.output_dir, auto_select_tab=True)
         else:
             self._refresh_cfd_results_from_dir(res.output_dir)
         for w in res.warnings:
@@ -1641,6 +2245,8 @@ class Ork2CfdApp(ctk.CTk):
             )
 
     def _on_error(self, exc: Exception) -> None:
+        if not self.winfo_exists():
+            return
         self._is_running = False
         self._stop_activity_ticker()
         self.btn_generate.configure(state="normal")
@@ -1649,8 +2255,10 @@ class Ork2CfdApp(ctk.CTk):
             self.btn_optimize_fins.configure(state="normal")
             self.btn_optimize_fins_card.configure(state="normal")
         self._display_cfd_result(self._last_cfd_result)
+        self.btn_solve_cfd.configure(text="Run CFD & Compute Cd")
         self._apply_progress_snapshot(self._tracker.error_snapshot(str(exc)))
-        self.title(self._base_title)
+        self._update_window_title()
+        self._run_log.log_exception("gui.pipeline", "Pipeline worker failed", exc)
         self._append_log(f"[ERROR] {exc}")
 
     def _on_open_ansys_guide(self) -> ctk.CTkToplevel | None:
@@ -1872,13 +2480,20 @@ class Ork2CfdApp(ctk.CTk):
         can_cfdpost = has_cfdpost and data_target is not None and data_target.exists()
         self.btn_viz_fluent.configure(state="normal" if can_fluent else "disabled")
         self.btn_viz_cfdpost.configure(state="normal" if can_cfdpost else "disabled")
+        can_contours = bool(run_pngs) or (
+            case_target is not None
+            and case_target.exists()
+            and data_target is not None
+            and data_target.exists()
+        )
         self.btn_viz_contours.configure(
-            state=("normal" if run_pngs else "disabled")
+            state=("normal" if can_contours else "disabled")
         )
 
     def _refresh_cfd_results_from_dir(self, out_dir: Path) -> None:
         parsed = parse_cfd_results(out_dir)
         self._display_cfd_result(parsed)
+        self._refresh_post_plots(out_dir)
 
     def _on_solve_cfd(self) -> None:
         if self._is_running:
@@ -1892,6 +2507,69 @@ class Ork2CfdApp(ctk.CTk):
             return
 
         cfg = self._collect_config()
+        ork_str = self.var_ork_path.get().strip()
+        ork_path = Path(ork_str) if ork_str else None
+        if ork_path is not None and ork_path.exists():
+            matches, stale_reason = package_matches_config(out_dir, ork_path, cfg)
+            if not matches:
+                self._append_log(
+                    f"[INFO] Existing CFD package in {out_dir} is out of date ({stale_reason}) "
+                    "— regenerating CAD & Fluent scripts for current settings before solving..."
+                )
+                refresh_cfg = PipelineConfig(
+                    cad=cfg.cad,
+                    domain=cfg.domain,
+                    flight=cfg.flight,
+                    deliverables=DeliverableConfig(
+                        export_step=True,
+                        export_rocket_step=False,
+                        export_stl=False,
+                        export_verification=False,
+                        generate_scripts=True,
+                        build_wbpj=False,
+                        archive_wbpz=False,
+                        auto_run_cfd=True,
+                        ansys_version=cfg.deliverables.ansys_version,
+                    ),
+                    mesh_convergence=cfg.mesh_convergence,
+                    stage_selection=cfg.stage_selection,
+                )
+                self._is_running = True
+                self._run_start_mono = time.monotonic()
+                self._last_elapsed_text = ""
+                self._tracker = WorkflowProgressTracker(
+                    mode="package_and_cfd",
+                    rocket_only=False,
+                    include_verify=False,
+                    include_wbpj=False,
+                    max_iters=refresh_cfg.flight.iterations,
+                    mesh_conv_levels=(
+                        refresh_cfg.mesh_convergence.max_levels
+                        if refresh_cfg.mesh_convergence.enabled
+                        else 1
+                    ),
+                )
+                self.btn_generate.configure(state="disabled")
+                self.btn_optimize_fins.configure(state="disabled")
+                self.btn_optimize_fins_card.configure(state="disabled")
+                self.btn_solve_cfd.configure(state="disabled", text="Regenerating & Solving...")
+                self._apply_progress_snapshot(
+                    self._tracker.start_snapshot(
+                        headline=(
+                            f"Regenerating CAD/Scripts & Solving CFD ({cfg.flight.cores} cores)..."
+                        ),
+                        detail=f"Updated settings ({stale_reason}) in {out_dir}",
+                    )
+                )
+                self._start_activity_ticker()
+                worker = threading.Thread(
+                    target=self._run_worker,
+                    args=(ork_path, out_dir, refresh_cfg),
+                    daemon=True,
+                )
+                worker.start()
+                return
+
         self._is_running = True
         self._run_start_mono = time.monotonic()
         self._last_elapsed_text = ""
@@ -1967,6 +2645,8 @@ class Ork2CfdApp(ctk.CTk):
             self._safe_after(0, self._on_solve_error, exc)
 
     def _on_solve_complete(self, cfd_res: CfdSolveResult) -> None:
+        if not self.winfo_exists():
+            return
         self._is_running = False
         self._stop_activity_ticker()
         self.btn_generate.configure(state="normal")
@@ -1976,6 +2656,7 @@ class Ork2CfdApp(ctk.CTk):
             self.btn_optimize_fins_card.configure(state="normal")
         self.btn_solve_cfd.configure(text="Run CFD & Compute Cd")
         self._display_cfd_result(cfd_res)
+        self._refresh_post_plots(cfd_res.output_dir, auto_select_tab=True)
         r0 = cfd_res.primary_run
         done_head = (
             f"Fluent Complete — Cd = {r0.total_cd:.4f} (M={r0.mach:.2f})"
@@ -2011,6 +2692,8 @@ class Ork2CfdApp(ctk.CTk):
             )
 
     def _on_solve_error(self, exc: Exception) -> None:
+        if not self.winfo_exists():
+            return
         self._is_running = False
         self._stop_activity_ticker()
         self.btn_generate.configure(state="normal")
@@ -2021,7 +2704,8 @@ class Ork2CfdApp(ctk.CTk):
         self.btn_solve_cfd.configure(text="Run CFD & Compute Cd")
         self._display_cfd_result(self._last_cfd_result)
         self._apply_progress_snapshot(self._tracker.error_snapshot(str(exc)))
-        self.title(self._base_title)
+        self._update_window_title()
+        self._run_log.log_exception("gui.cfd_solve", "CFD solve worker failed", exc)
         self._append_log(f"[ERROR] CFD solve failed: {exc}")
 
     def _on_optimize_fins(self) -> None:
@@ -2048,23 +2732,20 @@ class Ork2CfdApp(ctk.CTk):
                 "[ERROR] Select at least one fin parameter to optimize (Section 5)."
             )
             return
+        try:
+            manual_bounds = self._collect_manual_opt_bounds()
+        except ValueError as exc:
+            self._append_log(f"[ERROR] Invalid manual fin parameter bounds: {exc}")
+            return
 
-        try:
-            max_sims = max(3, int(float(self.var_opt_max_sims.get().strip())))
-        except ValueError:
-            max_sims = 10
-        try:
-            min_sm = max(0.2, float(self.var_opt_min_sm.get().strip()))
-        except ValueError:
-            min_sm = 2.0
-        try:
-            min_flutter_fos = max(0.0, float(self.var_opt_min_flutter_fos.get().strip()))
-        except ValueError:
-            min_flutter_fos = 2.0
-        try:
-            shear_modulus_gpa = max(0.05, float(self.var_opt_shear_modulus_gpa.get().strip()))
-        except ValueError:
-            shear_modulus_gpa = 15.0
+        max_sims = _parse_pos_int(self.var_opt_max_sims.get(), 10, minimum=3)
+        min_sm = max(0.2, _parse_finite_float(self.var_opt_min_sm.get(), 2.0))
+        min_flutter_fos = max(
+            0.0, _parse_finite_float(self.var_opt_min_flutter_fos.get(), 2.0)
+        )
+        shear_modulus_gpa = max(
+            0.05, _parse_finite_float(self.var_opt_shear_modulus_gpa.get(), 15.0)
+        )
 
         active = self._active_rocket()
         stem = sanitize_stem(active.name if active is not None else ork_path.stem)
@@ -2091,6 +2772,16 @@ class Ork2CfdApp(ctk.CTk):
                 "(supersonic). Verify Mach in Section 2 if booster stays subsonic (e.g. M=0.80)."
             )
 
+        analytic_only_cfd = bool(self.var_opt_analytic_only_cfd.get())
+        flutter_eps_mode = self._current_flutter_epsilon_mode()
+        max_taper = min(1.0, max(0.05, _parse_finite_float(self.var_opt_max_taper.get(), 1.0)))
+        raw_ov = self.var_opt_max_overhang_mm.get().strip()
+        max_overhang_m = (_parse_finite_float(raw_ov, 0.0) / 1000.0) if raw_ov else None
+        opt_domain_mode = (
+            cfg.domain.mode.value
+            if cfg.domain.mode in {DomainMode.SYMMETRY_HALF_SECTOR, DomainMode.SYMMETRY_SECTOR}
+            else "auto"
+        )
         opt_cfg = FinOptimizationConfig(
             max_sims=max_sims,
             stage_selection=cfg.stage_selection,
@@ -2103,8 +2794,14 @@ class Ork2CfdApp(ctk.CTk):
             min_static_margin_cal=min_sm,
             fin_shear_modulus_pa=shear_modulus_gpa * 1e9,
             min_flutter_sf=min_flutter_fos,
-            domain_mode="auto",
-            enclosure_shape=EnclosureShape.CYLINDER,
+            flutter_epsilon_mode=flutter_eps_mode,
+            max_taper_ratio=max_taper,
+            max_aft_overhang_m=max_overhang_m,
+            use_analytic_preopt=bool(self.var_opt_analytic_preopt.get()),
+            use_openrocket_sim=True,
+            analytic_only_then_cfd=analytic_only_cfd,
+            domain_mode=opt_domain_mode,
+            enclosure_shape=cfg.domain.shape,
             mesh_preset=cfg.flight.mesh_preset,
             target_yplus=cfg.flight.target_yplus,
             mesh_convergence_baseline=True,
@@ -2117,8 +2814,14 @@ class Ork2CfdApp(ctk.CTk):
             ram_limit_gb=cfg.flight.ram_limit_gb,
             max_cells=cfg.mesh_convergence.max_cells,
             dry_run=dry_run,
+            **manual_bounds,
         )
-        if conv_src is not None:
+        if analytic_only_cfd:
+            self._append_log(
+                "[INFO] Analytic Proxy Only mode: running analytical/OpenRocket proxy search, "
+                "applying best fin, and running 1 CFD solve."
+            )
+        elif conv_src is not None:
             self._append_log(
                 f"[INFO] Locking optimal mesh settings from prior convergence study: {conv_src}"
             )
@@ -2132,10 +2835,13 @@ class Ork2CfdApp(ctk.CTk):
         self._last_opt_result = None
         self._run_start_mono = time.monotonic()
         self._last_elapsed_text = ""
+        tracker_sims = 3 if analytic_only_cfd else opt_cfg.max_sims
         self._tracker = WorkflowProgressTracker(
             mode="fin_opt",
-            total_sims=opt_cfg.max_sims,
-            include_verify=(opt_cfg.verify_final and not opt_cfg.dry_run),
+            total_sims=tracker_sims,
+            include_verify=(
+                False if analytic_only_cfd else (opt_cfg.verify_final and not opt_cfg.dry_run)
+            ),
             max_iters=opt_cfg.iterations,
         )
         self.btn_generate.configure(state="disabled")
@@ -2170,7 +2876,12 @@ class Ork2CfdApp(ctk.CTk):
         self._append_log(
             f"[INFO] Starting fin optimization ({max_sims} sims, target={target_stage_key}, "
             f"params=[{param_desc}], SM>={min_sm:.2f} cal, FOS>={min_flutter_fos:.2f}, "
-            f"G={shear_modulus_gpa:.1f} GPa, dry_run={dry_run}) in {opt_dir}"
+            f"G_E={shear_modulus_gpa:.1f} GPa, eps_mode={flutter_eps_mode}, "
+            f"dry_run={dry_run}) in {opt_dir}"
+        )
+        self._append_log(
+            f"[INFO] Fin flutter model (Updated NACA TN 4197 / Bennett PoF #615): "
+            f"{FLUTTER_FORMULA_DISPLAY} [mode={flutter_eps_mode}]"
         )
 
         worker = threading.Thread(
@@ -2202,6 +2913,7 @@ class Ork2CfdApp(ctk.CTk):
                     opt_cfg.min_static_margin_cal,
                     opt_cfg.target_fin_stage,
                     stem,
+                    ("thickness" not in opt_cfg.active_params),
                 ),
                 fluent_line_callback=(
                     None
@@ -2209,11 +2921,19 @@ class Ork2CfdApp(ctk.CTk):
                     else (lambda line: self._safe_after(0, self._on_fluent_line, line))
                 ),
             )
-            self._safe_after(0, self._on_opt_complete, res, opt_cfg.min_static_margin_cal)
+            self._safe_after(
+                0,
+                self._on_opt_complete,
+                res,
+                opt_cfg.min_static_margin_cal,
+                ("thickness" not in opt_cfg.active_params),
+            )
         except Exception as exc:
             self._safe_after(0, self._on_opt_error, exc)
 
     def _on_opt_progress(self, msg: str, frac: float) -> None:
+        if not self.winfo_exists():
+            return
         snap = self._tracker.on_fin_opt_progress(msg, frac)
         self._apply_progress_snapshot(snap)
         if snap.should_log and snap.log_line:
@@ -2225,12 +2945,16 @@ class Ork2CfdApp(ctk.CTk):
         min_sm: float,
         target_stage: str,
         rocket_name: str,
+        thickness_locked: bool | None = None,
     ) -> None:
+        if not self.winfo_exists():
+            return
         self.opt_canvas.update_evaluations(
             evals,
             min_sm_cal=min_sm,
             target_stage_name=target_stage,
             rocket_name=rocket_name,
+            thickness_locked=thickness_locked,
         )
         if evals:
             base = evals[0]
@@ -2265,8 +2989,13 @@ class Ork2CfdApp(ctk.CTk):
                     self._display_cfd_result(best_parsed)
 
     def _on_opt_complete(
-        self, res: FinOptimizationResult, min_sm_cal: float | None = None
+        self,
+        res: FinOptimizationResult,
+        min_sm_cal: float | None = None,
+        thickness_locked: bool | None = None,
     ) -> None:
+        if not self.winfo_exists():
+            return
         self._is_running = False
         self._stop_activity_ticker()
         self._last_opt_result = res
@@ -2279,10 +3008,9 @@ class Ork2CfdApp(ctk.CTk):
         self._display_cfd_result(self._last_cfd_result)
 
         if min_sm_cal is None:
-            try:
-                resolved_min_sm = max(0.2, float(self.var_opt_min_sm.get().strip() or 2.0))
-            except ValueError:
-                resolved_min_sm = 2.0
+            resolved_min_sm = max(
+                0.2, _parse_finite_float(self.var_opt_min_sm.get(), 2.0)
+            )
         else:
             resolved_min_sm = float(min_sm_cal)
         self.opt_canvas.update_evaluations(
@@ -2290,6 +3018,7 @@ class Ork2CfdApp(ctk.CTk):
             min_sm_cal=resolved_min_sm,
             target_stage_name=res.target_stage_name,
             rocket_name=res.optimized_ork_path.stem.removesuffix("_optimized"),
+            thickness_locked=thickness_locked,
         )
         self.btn_opt_plot_png.configure(
             state=("normal" if res.cd_plot_path and res.cd_plot_path.exists() else "disabled")
@@ -2327,22 +3056,32 @@ class Ork2CfdApp(ctk.CTk):
                 detail=(
                     f"Best: cr={oc.root_chord*1000:.1f}mm ct={oc.tip_chord*1000:.1f}mm "
                     f"span={oc.span*1000:.1f}mm sweep={oc.sweep_angle_deg:.1f}° "
-                    f"SM={best.stability.static_margin_cal:.2f} cal"
+                    f"t={oc.thickness*1000:.2f}mm SM={best.stability.static_margin_cal:.2f} cal"
                 ),
             )
         )
         self.title(self._base_title)
+        if res.analytic_preopt is not None:
+            ap = res.analytic_preopt
+            self._append_log(
+                f"[OK] Pre-Search ({ap.engine}, {ap.evaluations} evals): "
+                f"Cd {ap.baseline_cd:.5f} -> {ap.best_cd:.5f} ({ap.elapsed_sec:.2f}s)"
+            )
         self._append_log(
             f"[OK] Fin Optimization finished: Whole-Stage/Rocket Cd "
             f"{res.baseline_eval.cd_total:.5f} -> {best.cd_total:.5f} ({res.delta_cd_pct:+.2f}%), "
             f"saved {res.optimized_ork_path.name}"
         )
         if best.run_dir:
-            best_parsed = parse_cfd_results(Path(best.run_dir))
+            best_dir = Path(best.run_dir)
+            best_parsed = parse_cfd_results(best_dir)
             if best_parsed is not None and best_parsed.runs:
                 self._display_cfd_result(best_parsed)
+                self._refresh_post_plots(best_dir)
 
     def _on_opt_error(self, exc: Exception) -> None:
+        if not self.winfo_exists():
+            return
         self._is_running = False
         self._stop_activity_ticker()
         self.btn_generate.configure(state="normal")
@@ -2357,7 +3096,8 @@ class Ork2CfdApp(ctk.CTk):
             text_color="#f87171",
         )
         self._apply_progress_snapshot(self._tracker.error_snapshot(str(exc)))
-        self.title(self._base_title)
+        self._update_window_title()
+        self._run_log.log_exception("gui.fin_opt", "Fin optimization worker failed", exc)
         self._append_log(f"[ERROR] Fin optimization failed: {exc}")
 
     def _on_open_opt_plot_png(self) -> None:
@@ -2417,25 +3157,325 @@ class Ork2CfdApp(ctk.CTk):
         out_dir = self._resolve_active_out_dir()
         if out_dir is None:
             return
-        run_pt = self._selected_mach_point(self._last_cfd_result)
-        pngs: list[Path] = []
-        if run_pt is not None:
-            for p in (run_pt.mach_contour_png, run_pt.pressure_contour_png):
-                if p is not None and p.exists():
-                    pngs.append(p)
-        if not pngs:
-            _c, _d, pngs = find_solved_files(out_dir)
-        if (
-            self._last_cfd_result is not None
-            and self._last_cfd_result.mesh_convergence is not None
-            and self._last_cfd_result.mesh_convergence.plot_png is not None
-            and self._last_cfd_result.mesh_convergence.plot_png.exists()
-            and self._last_cfd_result.mesh_convergence.plot_png not in pngs
-        ):
-            pngs.append(self._last_cfd_result.mesh_convergence.plot_png)
-        for p in pngs:
+        self._refresh_post_plots(out_dir, auto_select_tab=True)
+        if not self._post_images:
+            case_f, data_f, _pngs = find_solved_files(out_dir)
+            if case_f is not None and data_f is not None:
+                self._on_generate_post_plots()
+                return
+        else:
+            self._append_log(
+                f"[OK] Displaying {len(self._post_images)} post-processing plot(s) in "
+                "'CFD Post-Processing' tab."
+            )
+
+    def _resolve_outputs_root(self) -> Path | None:
+        out_dir = self._resolve_active_out_dir()
+        if out_dir is not None and out_dir.exists():
+            parent = out_dir.parent
+            if parent.is_dir() and any(
+                (d / "cfd_summary.json").exists() or (d / "optimization_history.json").exists()
+                for d in parent.iterdir()
+                if d.is_dir()
+            ):
+                return parent
+        default_out = Path.cwd() / "outputs"
+        return default_out if default_out.is_dir() else None
+
+    def _post_plot_key_for_label(self, label: str) -> str:
+        mapping = {
+            "2×2 Summary": "post_sheet",
+            "Mach": "mach",
+            "Pressure": "pressure",
+            "Static Pressure": "pressure",
+            "Velocity": "velocity_streamlines",
+            "Velocity & Streamlines": "velocity_streamlines",
+            "∇P (ANSYS)": "ansys_pressure_gradient",
+            "∇V (ANSYS)": "ansys_velocity_gradient",
+        }
+        return mapping.get(label, "post_sheet")
+
+    def _refresh_post_plots(
+        self,
+        out_dir: Path | None,
+        *,
+        auto_select_tab: bool = False,
+    ) -> None:
+        has_all_root = self._resolve_outputs_root() is not None
+        self.btn_open_all_runs_pdf.configure(state="normal" if has_all_root else "disabled")
+        if out_dir is None or not Path(out_dir).exists():
+            self._post_images = {}
+            self.post_canvas.clear()
+            self.btn_post_generate.configure(state="disabled")
+            self.btn_ansys_gradients.configure(state="disabled")
+            self.btn_sweep_videos.configure(state="disabled")
+            self.btn_post_open_png.configure(state="disabled")
+            self.btn_open_pdf.configure(state="disabled")
+            return
+
+        out_p = Path(out_dir)
+        case_f, data_f, _pngs = find_solved_files(out_p)
+        has_hdf5 = (
+            case_f is not None
+            and case_f.exists()
+            and data_f is not None
+            and data_f.exists()
+        )
+        has_cfdpost = (
+            self._ansys_install is not None
+            and self._ansys_install.cfdpost_exe is not None
+            and self._ansys_install.cfdpost_exe.exists()
+        )
+        has_run_meta = (
+            (out_p / "cfd_summary.json").exists()
+            or (out_p / "optimization_history.json").exists()
+            or find_run_pdf_report(out_p) is not None
+            or (
+                self._last_opt_result is not None
+                and (self._last_opt_result.output_dir / "optimization_history.json").exists()
+            )
+        )
+        self.btn_post_generate.configure(state="normal" if has_hdf5 else "disabled")
+        self.btn_ansys_gradients.configure(
+            state="normal" if (has_hdf5 and has_cfdpost) else "disabled"
+        )
+        self.btn_sweep_videos.configure(
+            state="normal" if (has_hdf5 and has_cfdpost) else "disabled"
+        )
+        self.btn_open_pdf.configure(state="normal" if has_run_meta else "disabled")
+        self._post_images = find_post_images(out_p)
+        self._on_post_plot_type_change()
+        if auto_select_tab and self._post_images:
+            self.viz_tabs.set("CFD Post-Processing")
+
+    def _on_post_plot_type_change(self, _value: str | None = None) -> None:
+        if not self._post_images:
+            self.post_canvas.clear()
+            self.btn_post_open_png.configure(state="disabled")
+            return
+        key = self._post_plot_key_for_label(self.var_post_plot_type.get())
+        target = self._post_images.get(key) or next(iter(self._post_images.values()))
+        shown = self.post_canvas.show_image(target)
+        self.btn_post_open_png.configure(state="normal" if shown else "disabled")
+
+    def _on_generate_post_plots(self) -> None:
+        out_dir = self._resolve_active_out_dir()
+        if out_dir is None or not out_dir.exists():
+            self._append_log("[WARN] No solved output directory selected for post-processing.")
+            return
+        self.btn_post_generate.configure(state="disabled", text="Generating...")
+        self._append_log(
+            "[INFO] Generating Mach, Pressure, Velocity+Streamlines, and Residual plots "
+            f"in {out_dir.name}..."
+        )
+
+        def _worker() -> None:
+            try:
+                generated = generate_post_images(out_dir)
+                self._safe_after(0, self._on_post_plots_ready, out_dir, generated)
+            except Exception as exc:
+                self._safe_after(0, self._on_post_plots_error, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_post_plots_ready(self, out_dir: Path, generated: dict[str, Path]) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_post_generate.configure(state="normal", text="Generate Plots")
+        self._post_images = dict(generated)
+        self._on_post_plot_type_change()
+        self.viz_tabs.set("CFD Post-Processing")
+        self._append_log(
+            f"[OK] Generated {len(generated)} CFD post-processing plots "
+            "(Mach, Pressure, Streamlines, Summary)."
+        )
+
+    def _on_post_plots_error(self, exc: Exception) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_post_generate.configure(state="normal", text="Generate Plots")
+        self._run_log.log_exception(
+            "gui.post_plots", "Failed to generate post-processing plots", exc
+        )
+        self._append_log(f"[ERROR] Failed to generate post-processing plots: {exc}")
+
+    def _on_open_post_png(self) -> None:
+        p = self.post_canvas.current_path
+        if p is not None and p.exists():
             os.startfile(str(p))
-            self._append_log(f"[OK] Opened contour image: {p.name}")
+            self._append_log(f"[OK] Opened post-processing image: {p.name}")
+
+    def _on_generate_sweep_videos(self) -> None:
+        out_dir = self._resolve_active_out_dir()
+        if out_dir is None or not out_dir.exists():
+            self._append_log("[WARN] No solved output directory selected for sweep videos.")
+            return
+        self.btn_sweep_videos.configure(state="disabled", text="Rendering...")
+        self._append_log(
+            "[INFO] Rendering 3D axial sweep MP4 videos (Velocity, Pressure, Density) "
+            f"via CFD-Post in {out_dir.name}..."
+        )
+
+        def _worker() -> None:
+            try:
+                videos = generate_sweep_videos(
+                    out_dir,
+                    ansys_install=self._ansys_install,
+                    log_callback=lambda msg: self._safe_after(
+                        0, self._append_log, f"[INFO] {msg}"
+                    ),
+                )
+                self._safe_after(0, self._on_sweep_videos_ready, out_dir, videos)
+            except Exception as exc:
+                self._safe_after(0, self._on_sweep_videos_error, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_sweep_videos_ready(self, out_dir: Path, videos: dict[str, Path]) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_sweep_videos.configure(state="normal", text="Sweep Videos (270f)")
+        names = ", ".join(p.name for p in videos.values())
+        self._append_log(f"[OK] Generated {len(videos)} sweep video(s): {names}")
+        existing = find_sweep_videos(out_dir)
+        if existing:
+            os.startfile(str(out_dir))
+
+    def _on_sweep_videos_error(self, exc: Exception) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_sweep_videos.configure(state="normal", text="Sweep Videos (270f)")
+        self._run_log.log_exception("gui.sweep_video", "Failed to generate sweep videos", exc)
+        self._append_log(f"[ERROR] Sweep video generation failed: {exc}")
+
+    def _on_generate_ansys_gradients(self) -> None:
+        out_dir = self._resolve_active_out_dir()
+        if out_dir is None or not out_dir.exists():
+            self._append_log("[WARN] No solved output directory selected for ANSYS gradients.")
+            return
+        self.btn_ansys_gradients.configure(state="disabled", text="Rendering 4K...")
+        self._append_log(
+            "[INFO] Rendering 4K ANSYS Pressure & Velocity Gradient PNGs in "
+            f"{out_dir.name}..."
+        )
+
+        def _worker() -> None:
+            try:
+                generated = generate_ansys_gradient_images(
+                    out_dir,
+                    ansys_install=self._ansys_install,
+                    log_callback=lambda msg: self._safe_after(
+                        0, self._append_log, f"[INFO] {msg}"
+                    ),
+                )
+                self._safe_after(0, self._on_ansys_gradients_ready, out_dir, generated)
+            except Exception as exc:
+                self._safe_after(0, self._on_ansys_gradients_error, exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ansys_gradients_ready(
+        self, out_dir: Path, generated: dict[str, Path]
+    ) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_ansys_gradients.configure(state="normal", text="ANSYS Gradients")
+        self._post_images = find_post_images(out_dir)
+        self._post_images.update(generated)
+        self.var_post_plot_type.set("∇P (ANSYS)")
+        self._on_post_plot_type_change()
+        self.viz_tabs.set("CFD Post-Processing")
+        self._append_log(
+            "[OK] Generated 4K ANSYS gradient images: "
+            + ", ".join(p.name for p in generated.values())
+        )
+
+    def _on_ansys_gradients_error(self, exc: Exception) -> None:
+        if not self.winfo_exists():
+            return
+        self.btn_ansys_gradients.configure(state="normal", text="ANSYS Gradients")
+        self._run_log.log_exception(
+            "gui.ansys_gradients", "Failed to render ANSYS gradient images", exc
+        )
+        self._append_log(f"[ERROR] ANSYS gradient rendering failed: {exc}")
+
+    def _on_open_run_pdf(self) -> None:
+        out_dir = self._resolve_active_out_dir()
+        if (
+            self._last_opt_result is not None
+            and (self._last_opt_result.output_dir / "optimization_history.json").exists()
+        ):
+            target_dir = self._last_opt_result.output_dir
+        elif out_dir is not None and out_dir.exists():
+            target_dir = out_dir
+        else:
+            self._append_log("[WARN] No solved output directory selected for Run PDF.")
+            return
+
+        existing = find_run_pdf_report(target_dir)
+        if existing is not None and existing.exists():
+            os.startfile(str(existing))
+            self._append_log(f"[OK] Opened Run PDF: {existing.name}")
+            return
+
+        self.btn_open_pdf.configure(state="disabled", text="Building PDF...")
+        self._append_log(f"[INFO] Generating single-run PDF report in {target_dir.name}...")
+
+        def _worker() -> None:
+            try:
+                pdf_path = generate_run_pdf_report(target_dir)
+                self._safe_after(0, self._on_pdf_ready, pdf_path, False)
+            except Exception as exc:
+                self._safe_after(0, self._on_pdf_error, exc, False)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_open_all_runs_pdf(self) -> None:
+        root = self._resolve_outputs_root()
+        if root is None or not root.exists():
+            self._append_log("[WARN] No outputs directory found for consolidated All-Runs PDF.")
+            return
+
+        existing = find_all_runs_pdf_report(root)
+        if existing is not None and existing.exists():
+            os.startfile(str(existing))
+            self._append_log(f"[OK] Opened consolidated All-Runs PDF: {existing.name}")
+            return
+
+        self.btn_open_all_runs_pdf.configure(state="disabled", text="Building PDF...")
+        self._append_log(
+            f"[INFO] Generating consolidated All-Runs PDF report across {root}..."
+        )
+
+        def _worker() -> None:
+            try:
+                pdf_path = generate_all_runs_pdf_report(root)
+                self._safe_after(0, self._on_pdf_ready, pdf_path, True)
+            except Exception as exc:
+                self._safe_after(0, self._on_pdf_error, exc, True)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_pdf_ready(self, pdf_path: Path, is_all_runs: bool) -> None:
+        if not self.winfo_exists():
+            return
+        if is_all_runs:
+            self.btn_open_all_runs_pdf.configure(state="normal", text="All-Runs PDF")
+        else:
+            self.btn_open_pdf.configure(state="normal", text="Open Run PDF")
+        if pdf_path.exists():
+            os.startfile(str(pdf_path))
+        self._append_log(f"[OK] Generated & opened PDF report: {pdf_path.name}")
+
+    def _on_pdf_error(self, exc: Exception, is_all_runs: bool) -> None:
+        if not self.winfo_exists():
+            return
+        if is_all_runs:
+            self.btn_open_all_runs_pdf.configure(state="normal", text="All-Runs PDF")
+        else:
+            self.btn_open_pdf.configure(state="normal", text="Open Run PDF")
+        self._run_log.log_exception("gui.report_pdf", "Failed to generate PDF report", exc)
+        self._append_log(f"[ERROR] PDF report failed: {exc}")
 
     def _on_run_fluent(self) -> None:
         if self._last_result is None:
@@ -2568,7 +3608,7 @@ class Ork2CfdApp(ctk.CTk):
 
     def _tick_activity(self) -> None:
         self._ticker_after_id = None
-        if not self._is_running:
+        if not self._is_running or not self.winfo_exists():
             return
         self._spinner_idx = (self._spinner_idx + 1) % len(_SPINNER_FRAMES)
         self._apply_progress_snapshot(self._last_snapshot)
@@ -2595,6 +3635,7 @@ class Ork2CfdApp(ctk.CTk):
         self.log_box.configure(state="disabled")
 
     def _append_log(self, text: str) -> None:
+        self._run_log.log_gui_message(text, source="gui")
         ts = datetime.now().strftime("%H:%M:%S")
         formatted = f"[{ts}] {text}\n"
         tag = None
@@ -2622,8 +3663,326 @@ class Ork2CfdApp(ctk.CTk):
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
+    def _update_window_title(self) -> None:
+        if self._current_work_path is not None:
+            self.title(f"{self._current_work_path.name} — {self._base_title}")
+        else:
+            self.title(self._base_title)
 
-def launch_gui(initial_ork: Path | None = None) -> None:
+    def _handle_tk_exception(self, exc_type, exc_value, exc_tb) -> None:
+        import traceback
+
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        self._run_log.record(
+            "ERROR",
+            "gui.tk_callback",
+            f"Tkinter callback {exc_type.__name__}: {exc_value}",
+            traceback_text=tb_text,
+        )
+        with contextlib.suppress(Exception):
+            if self.winfo_exists():
+                self._append_log(f"[ERROR] UI error ({exc_type.__name__}): {exc_value}")
+
+    def _collect_work_project(self) -> WorkProject:
+        cfg = self._collect_config()
+        ork_str = self.var_ork_path.get().strip()
+        out_str = self.var_out_dir.get().strip()
+        ork_path = Path(ork_str) if ork_str else None
+        out_dir = Path(out_str) if out_str else None
+        proj_name = (
+            self._rocket.name
+            if self._rocket is not None
+            else (
+                self._current_work_path.stem
+                if self._current_work_path is not None
+                else (ork_path.stem if ork_path is not None else "Untitled Rocket")
+            )
+        )
+
+        bounds: dict[str, tuple[str, str]] = {}
+        for key, _lbl, _chk, min_v, max_v, *_rest in self._opt_bound_specs:
+            bounds[key] = (min_v.get().strip(), max_v.get().strip())
+
+        target_key = self._opt_target_label_to_key.get(
+            self.var_opt_target.get(),
+            self.var_opt_target.get() or "booster",
+        )
+        raw_ov_w = self.var_opt_max_overhang_mm.get().strip()
+        fin_opt = FinOptProjectSettings(
+            target_stage_key=target_key,
+            max_sims=_parse_pos_int(self.var_opt_max_sims.get(), 10, minimum=1),
+            min_static_margin_cal=_parse_finite_float(self.var_opt_min_sm.get(), 2.0),
+            min_flutter_fos=_parse_finite_float(self.var_opt_min_flutter_fos.get(), 2.0),
+            shear_modulus_gpa=_parse_finite_float(self.var_opt_shear_modulus_gpa.get(), 15.0),
+            flutter_epsilon_mode=self._current_flutter_epsilon_mode(),
+            max_taper_ratio=min(
+                1.0, max(0.05, _parse_finite_float(self.var_opt_max_taper.get(), 1.0))
+            ),
+            max_aft_overhang_mm=(_parse_finite_float(raw_ov_w, 0.0) if raw_ov_w else None),
+            verify_final=self.var_opt_verify.get(),
+            dry_run=self.var_opt_dry_run.get(),
+            analytic_preopt=self.var_opt_analytic_preopt.get(),
+            analytic_only_then_cfd=self.var_opt_analytic_only_cfd.get(),
+            param_root_chord=self.var_opt_param_root.get(),
+            param_tip_chord=self.var_opt_param_tip.get(),
+            param_span=self.var_opt_param_span.get(),
+            param_sweep_angle_deg=self.var_opt_param_sweep.get(),
+            param_thickness=self.var_opt_param_thickness.get(),
+            param_cross_section=self.var_opt_param_cross_section.get(),
+            bounds=bounds,
+        )
+
+        primary_cfd = (
+            self._last_cfd_result.primary_run if self._last_cfd_result is not None else None
+        )
+        last_run = LastRunSummary(
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            run_log_path=str(self._run_log.session_log_path),
+            last_cd=primary_cfd.total_cd if primary_cfd is not None else None,
+            last_mach=primary_cfd.mach if primary_cfd is not None else cfg.flight.mach,
+            notes="Saved from ork2cfd GUI",
+        )
+        return WorkProject(
+            project_name=proj_name,
+            ork_file=ork_path,
+            output_dir=out_dir,
+            pipeline_config=cfg,
+            ui=UiProjectSettings(
+                export_preset=self.var_export_preset.get(),
+                dark_mode=self.var_dark.get(),
+            ),
+            fin_optimization=fin_opt,
+            last_run=last_run,
+            source_path=self._current_work_path,
+        )
+
+    def _apply_work_project(self, project: WorkProject) -> None:
+        cfg = project.pipeline_config
+
+        # Apply theme preference first if changed
+        if bool(project.ui.dark_mode) != bool(self.var_dark.get()):
+            self.var_dark.set(bool(project.ui.dark_mode))
+            self._toggle_theme()
+
+        # Load referenced .ork file first so stage & fin-target dropdowns populate
+        if project.ork_file is not None:
+            if project.ork_file.exists():
+                self._load_ork(project.ork_file)
+            else:
+                self.var_ork_path.set(str(project.ork_file))
+                self._append_log(
+                    f"[WARN] Referenced .ork file not found: {project.ork_file}. "
+                    "Settings loaded; browse for the .ork file to preview/generate."
+                )
+
+        if project.output_dir is not None:
+            self._auto_out_dir = None
+            self.var_out_dir.set(str(project.output_dir))
+
+        # Restore stage selection matching stored key
+        for lbl, key in self._stage_label_to_key.items():
+            if key == cfg.stage_selection:
+                self.var_stage.set(lbl)
+                break
+
+        # Flight & physics
+        self.var_mach.set(f"{cfg.flight.mach:g}")
+        self.var_alt.set(f"{cfg.flight.altitude_m:g}")
+        self.var_aoa.set(f"{cfg.flight.aoa_deg:g}")
+        self.var_yplus.set(f"{cfg.flight.target_yplus:g}")
+        self.var_regime.set(cfg.flight.regime_override.value)
+        self.var_preset.set(cfg.flight.mesh_preset.value)
+        self.var_cores.set(str(cfg.flight.cores))
+        if cfg.flight.ram_limit_gb is not None:
+            self.var_ram_limit_gb.set(f"{cfg.flight.ram_limit_gb:.1f}")
+        self.var_iters.set(str(cfg.flight.iterations))
+        self.var_mesh_conv.set(cfg.mesh_convergence.enabled)
+        self.var_mesh_conv_tol.set(f"{cfg.mesh_convergence.cd_rel_tol * 100.0:g}")
+
+        # CAD & domain
+        self.var_mode.set(cfg.domain.mode.value)
+        self.var_shape.set(cfg.domain.shape.value)
+        self.var_blunt_mm.set(f"{cfg.cad.tip_blunt_radius_m * 1000.0:g}")
+        self.var_schema.set(cfg.cad.step_schema)
+        self.var_bois.set(cfg.domain.boi.enabled)
+        self.var_fillets.set(cfg.cad.apply_fin_fillets)
+        self.var_rail_btns.set(cfg.cad.include_rail_buttons)
+        self.var_lugs.set(cfg.cad.include_launch_lugs)
+
+        # Deliverables & preset
+        self.var_export_preset.set(project.ui.export_preset)
+        self.var_step.set(cfg.deliverables.export_step)
+        self.var_rocket_step.set(cfg.deliverables.export_rocket_step)
+        self.var_stl.set(cfg.deliverables.export_stl)
+        self.var_verify.set(cfg.deliverables.export_verification)
+        self.var_scripts.set(cfg.deliverables.generate_scripts)
+        self.var_wbpj.set(cfg.deliverables.build_wbpj)
+        self.var_wbpz.set(cfg.deliverables.archive_wbpz)
+        self.var_auto_cfd.set(cfg.deliverables.auto_run_cfd)
+        self.var_sweep_videos.set(cfg.deliverables.generate_sweep_videos)
+        self._sync_generate_button_label()
+
+        # Fin optimization settings
+        fo = project.fin_optimization
+        for lbl, key in self._opt_target_label_to_key.items():
+            if key == fo.target_stage_key:
+                self.var_opt_target.set(lbl)
+                break
+        self.var_opt_max_sims.set(str(fo.max_sims))
+        self.var_opt_min_sm.set(f"{fo.min_static_margin_cal:g}")
+        self.var_opt_min_flutter_fos.set(f"{fo.min_flutter_fos:g}")
+        self.var_opt_shear_modulus_gpa.set(f"{fo.shear_modulus_gpa:g}")
+        self.var_opt_flutter_epsilon_mode.set(
+            self._opt_flutter_mode_key_to_label.get(
+                fo.flutter_epsilon_mode,
+                "Swept Centroid (ε = Cx/cr − 0.25)",
+            )
+        )
+        self.var_opt_max_taper.set(f"{fo.max_taper_ratio:g}")
+        self.var_opt_max_overhang_mm.set(
+            f"{fo.max_aft_overhang_mm:g}" if fo.max_aft_overhang_mm is not None else ""
+        )
+        self._refresh_opt_flutter_notice()
+        self.var_opt_verify.set(fo.verify_final)
+        self.var_opt_dry_run.set(fo.dry_run)
+        self.var_opt_analytic_preopt.set(fo.analytic_preopt)
+        self.var_opt_analytic_only_cfd.set(fo.analytic_only_then_cfd)
+        self.var_opt_param_root.set(fo.param_root_chord)
+        self.var_opt_param_tip.set(fo.param_tip_chord)
+        self.var_opt_param_span.set(fo.param_span)
+        self.var_opt_param_sweep.set(fo.param_sweep_angle_deg)
+        self.var_opt_param_thickness.set(fo.param_thickness)
+        self.var_opt_param_cross_section.set(fo.param_cross_section)
+        for key, _lbl, _chk, min_v, max_v, *_rest in self._opt_bound_specs:
+            if key in fo.bounds:
+                min_s, max_s = fo.bounds[key]
+                min_v.set(min_s)
+                max_v.set(max_s)
+
+        self._refresh_opt_param_summary()
+        self._update_rocket_summary()
+        self._refresh_calculations()
+        self._refresh_next_steps()
+        if project.output_dir is not None and project.output_dir.exists():
+            self._refresh_cfd_results_from_dir(project.output_dir)
+
+    def _browse_work(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Open ork2cfd Project (.work)",
+            filetypes=[("ork2cfd Work Project", "*.work"), ("All files", "*.*")],
+        )
+        if path:
+            self._load_work(Path(path))
+
+    def _load_work(self, work_path: Path) -> None:
+        try:
+            proj = load_work_file(work_path)
+        except Exception as exc:
+            self._run_log.log_exception("gui.workfile", f"Failed to load {work_path.name}", exc)
+            self._append_log(f"[ERROR] Failed to open .work file '{work_path.name}': {exc}")
+            return
+
+        self._current_work_path = proj.source_path or work_path.resolve()
+        self._run_log.set_context(work_file=self._current_work_path)
+        self._apply_work_project(proj)
+        self._update_window_title()
+        self._append_log(
+            f"[OK] Loaded project '{proj.project_name}' from {self._current_work_path.name}."
+        )
+
+    def _save_work(self) -> None:
+        if self._current_work_path is None:
+            self._save_work_as()
+            return
+        try:
+            proj = self._collect_work_project()
+            saved = save_work_file(proj, self._current_work_path)
+            self._current_work_path = saved.resolve()
+            self._run_log.set_context(work_file=self._current_work_path)
+            self._update_window_title()
+            self._append_log(f"[OK] Saved project to {self._current_work_path.name}.")
+        except Exception as exc:
+            self._run_log.log_exception("gui.workfile", "Failed to save .work file", exc)
+            self._append_log(f"[ERROR] Failed to save .work file: {exc}")
+
+    def _save_work_as(self) -> None:
+        default_stem = sanitize_stem(self._rocket.name) if self._rocket is not None else "project"
+        initial_dir = (
+            str(self._current_work_path.parent)
+            if self._current_work_path is not None
+            else (
+                str(Path(self.var_ork_path.get().strip()).parent)
+                if self.var_ork_path.get().strip()
+                else str(Path.cwd())
+            )
+        )
+        path = filedialog.asksaveasfilename(
+            title="Save ork2cfd Project (.work)",
+            initialdir=initial_dir,
+            initialfile=f"{default_stem}.work",
+            defaultextension=".work",
+            filetypes=[("ork2cfd Work Project", "*.work"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        self._current_work_path = Path(path)
+        self._save_work()
+
+    def _open_log_viewer(self) -> BugLogViewerWindow | None:
+        if self._log_viewer_win is not None:
+            try:
+                if self._log_viewer_win.winfo_exists():
+                    self._log_viewer_win.lift()
+                    self._log_viewer_win.focus()
+                    self._log_viewer_win.refresh_view()
+                    return self._log_viewer_win
+            except (RuntimeError, tk.TclError):
+                self._log_viewer_win = None
+
+        win = BugLogViewerWindow(
+            self,
+            self._run_log,
+            dark=self.var_dark.get(),
+            extra_metadata_provider=lambda: {
+                "work_file": str(self._current_work_path) if self._current_work_path else None,
+                "ork_file": self.var_ork_path.get().strip() or None,
+                "output_dir": self.var_out_dir.get().strip() or None,
+                "mach": self.var_mach.get(),
+                "domain_mode": self.var_mode.get(),
+            },
+        )
+        self._log_viewer_win = win
+        return win
+
+    def _export_debug_bundle(self) -> None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = filedialog.asksaveasfilename(
+            title="Export ork2cfd Debug Bundle (.zip)",
+            initialfile=f"ork2cfd_debug_{stamp}.zip",
+            defaultextension=".zip",
+            filetypes=[("ZIP archive", "*.zip"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            out_zip = self._run_log.export_debug_bundle(
+                Path(path),
+                extra_metadata={
+                    "work_file": str(self._current_work_path) if self._current_work_path else None,
+                    "ork_file": self.var_ork_path.get().strip() or None,
+                    "output_dir": self.var_out_dir.get().strip() or None,
+                },
+            )
+            self._append_log(f"[OK] Exported debug bundle: {out_zip}")
+        except Exception as exc:
+            self._run_log.log_exception("gui.debug_bundle", "Failed to export debug bundle", exc)
+            self._append_log(f"[ERROR] Failed to export debug bundle: {exc}")
+
+
+def launch_gui(
+    initial_ork: Path | None = None,
+    initial_work: Path | None = None,
+) -> None:
     """Launch the ork2cfd CustomTkinter desktop application."""
-    app = Ork2CfdApp(initial_ork=initial_ork)
+    app = Ork2CfdApp(initial_ork=initial_ork, initial_work=initial_work)
     app.mainloop()

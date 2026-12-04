@@ -134,6 +134,7 @@ class DeliverableConfig:
     build_wbpj: bool = True
     archive_wbpz: bool = False
     auto_run_cfd: bool = False
+    generate_sweep_videos: bool = False
     ansys_version: str | None = None
 
 

@@ -431,3 +431,61 @@ def test_mesh_convergence_divergence_recovery_and_abort(tmp_path: Path) -> None:
     assert recovered.mesh_convergence.stop_reason == "finer_level_diverged_recovered"
     assert len(recovered.mesh_convergence.levels) == 1
     assert (div_l2_dir / "TestRocket.cas.h5").read_text(encoding="utf-8") == "cas-1"
+
+
+def test_mesh_convergence_msh_restore_and_nonuniform_gci(tmp_path: Path) -> None:
+    """Verify .msh.h5 recovery, non-primary divergence check, and non-uniform GCI."""
+    out_dir = tmp_path / "msh_restore"
+    out_dir.mkdir()
+    (out_dir / "run_fluent.py").write_text('MESH_PRESET = "coarse"\nSURF_MAX_M = 0.015\n')
+    calls = 0
+
+    def _solve_msh(output_dir: Path, *_a, **_k):
+        nonlocal calls
+        calls += 1
+        msh = output_dir / "TestRocket.msh.h5"
+        cas = output_dir / "TestRocket.cas.h5"
+        msh.write_text(f"msh-level-{calls}", encoding="utf-8")
+        cas.write_text(f"cas-level-{calls}", encoding="utf-8")
+        run2_div = calls == 2
+        return CfdSolveResult(
+            rocket_name="TestRocket",
+            output_dir=output_dir,
+            altitude_m=500.0,
+            aoa_deg=0.0,
+            sym_factor=4.0,
+            s_ref_m2=0.01,
+            mesh_cells=100_000 * calls,
+            runs=(
+                CfdMachPoint(0.8, 270.0, 0.52, 200.0, 28.0, cas, None),
+                CfdMachPoint(
+                    1.5,
+                    500.0,
+                    -4.0 if run2_div else 0.72,
+                    400.0,
+                    28.0,
+                    cas,
+                    None,
+                    diverged=run2_div,
+                ),
+            ),
+        )
+
+    rec = run_mesh_convergence_blocking(
+        output_dir=out_dir,
+        ansys_install=None,
+        conv_config=MeshConvergenceConfig(enabled=True, max_levels=3),
+        solve_fn=_solve_msh,
+    )
+    assert rec.mesh_convergence is not None
+    assert rec.mesh_convergence.stop_reason == "finer_level_diverged_recovered"
+    assert (out_dir / "TestRocket.msh.h5").read_text(encoding="utf-8") == "msh-level-1"
+
+    # Non-uniform grid refinement with monotonic O(h^2): eps32 can be < eps21 when r32 < r21
+    l1 = MeshRefinementLevel(1, 2.0, 0.02, 100_000, 0.2, 0.5 + 0.04 * (2.0**2), 200.0, 20.0)
+    l2 = MeshRefinementLevel(2, 1.8, 0.018, 137_174, 0.22, 0.5 + 0.04 * (1.8**2), 195.0, 20.0)
+    l3 = MeshRefinementLevel(3, 1.0, 0.01, 800_000, 0.25, 0.5 + 0.04 * (1.0**2), 185.0, 20.0)
+    gci, rich, p = compute_gci_metrics([l1, l2, l3], 1.35)
+    assert p == pytest.approx(2.0, abs=0.05)
+    assert rich == pytest.approx(0.5, abs=1e-4)
+    assert gci is not None and gci > 0.0

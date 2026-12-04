@@ -22,9 +22,11 @@ def _symmetry_multiplier(rocket: RocketModel, mode: DomainMode) -> float:
     if mode == DomainMode.SYMMETRY_HALF:
         return 2.0
     if mode == DomainMode.SYMMETRY_SECTOR:
-        return float(max(1, rocket.rotational_symmetry_order))
+        n_sym = rocket.rotational_symmetry_order
+        return float(n_sym) if n_sym > 1 else 1.0
     if mode == DomainMode.SYMMETRY_HALF_SECTOR:
-        return float(2 * max(1, rocket.rotational_symmetry_order))
+        n_sym = rocket.rotational_symmetry_order
+        return float(2 * n_sym) if n_sym > 1 else 1.0
     return 1.0
 
 
@@ -64,8 +66,20 @@ def generate_ansys_scripts(
     sym_mult = _symmetry_multiplier(rocket, config.domain.mode)
     wbpj_name = wbpj_target.name if config.deliverables.build_wbpj else None
 
-    fin_face_size_m = round(max(0.0015, min(0.005, bl.surface_max_size_m * 0.40)), 6)
-    nose_face_size_m = round(max(0.0025, min(0.008, bl.surface_max_size_m * 0.60)), 6)
+    fin_face_size_m = round(
+        min(
+            bl.surface_max_size_m * 0.75,
+            max(bl.surface_min_size_m * 1.25, min(0.005, bl.surface_max_size_m * 0.40)),
+        ),
+        6,
+    )
+    nose_face_size_m = round(
+        min(
+            bl.surface_max_size_m * 0.90,
+            max(fin_face_size_m, min(0.008, bl.surface_max_size_m * 0.60)),
+        ),
+        6,
+    )
     aoa_rad = math.radians(config.flight.aoa_deg)
     flow_dir_x = math.cos(aoa_rad)
     flow_dir_y = math.sin(aoa_rad)

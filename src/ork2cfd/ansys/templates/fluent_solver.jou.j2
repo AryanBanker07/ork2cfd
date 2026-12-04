@@ -23,10 +23,10 @@
 {% if solver_rec.energy_enabled %}
 /define/models/energy yes no no no no
 /define/materials/change-create air air yes ideal-gas no no yes sutherland three-coefficient-method 1.716e-05 273.15 110.4 no no no
-/define/operating-conditions/operating-pressure 0.0
-{% else %}
-/define/materials/change-create air air yes constant {{ "%.6f" | format(bl.atmosphere.density_kg_m3) }} no no yes constant {{ "%.8e" | format(bl.atmosphere.viscosity_pa_s) }} no no no
+{% endif %}
 /define/operating-conditions/operating-pressure {{ "%.2f" | format(bl.atmosphere.pressure_pa) }}
+{% if not solver_rec.energy_enabled %}
+/define/materials/change-create air air yes constant {{ "%.6f" | format(bl.atmosphere.density_kg_m3) }} no no yes constant {{ "%.8e" | format(bl.atmosphere.viscosity_pa_s) }} no no no
 {% endif %}
 
 /define/models/viscous/kw-sst yes
@@ -34,19 +34,21 @@
 ; Reference values from OpenRocket geometry ({{ rocket.name | replace('\n', ' ') | replace('\r', ' ') }})
 /report/reference-values/area {{ "%.8f" | format(rocket.reference_area / symmetry_multiplier) }}
 /report/reference-values/length {{ "%.6f" | format(rocket.total_length) }}
+/report/reference-values/pressure 0.0
 /report/reference-values/velocity {{ "%.4f" | format(bl.velocity_m_s) }}
 /report/reference-values/density {{ "%.6f" | format(bl.atmosphere.density_kg_m3) }}
 /report/reference-values/viscosity {{ "%.8e" | format(bl.atmosphere.viscosity_pa_s) }}
 /report/reference-values/temperature {{ "%.2f" | format(bl.atmosphere.temperature_k) }}
 
 ; Boundary conditions ({{ solver_rec.farfield_bc_type }} / {{ solver_rec.outlet_bc_type }})
+{% set pff_gauge = 0.0 if solver_rec.energy_enabled else bl.atmosphere.pressure_pa %}
 {% for zname in active_zones %}
-{% if zname in ["farfield", "inlet"] and solver_rec.farfield_bc_type == "pressure-far-field" %}
+{% if (zname in ["farfield", "inlet"] and solver_rec.farfield_bc_type == "pressure-far-field") or (zname == "outlet" and solver_rec.outlet_bc_type == "pressure-far-field") %}
 /define/boundary-conditions/zone-type {{ zname }} pressure-far-field
-/define/boundary-conditions/pressure-far-field {{ zname }} no {{ "%.2f" | format(bl.atmosphere.pressure_pa) }} no {{ flight.mach }} no {{ "%.2f" | format(bl.atmosphere.temperature_k) }} no {{ "%.6f" | format(flow_dir_x) }} no {{ "%.6f" | format(flow_dir_y) }} no 0.0 no no yes 5 10
+/define/boundary-conditions/pressure-far-field {{ zname }} no {{ "%.2f" | format(pff_gauge) }} no {{ flight.mach }} no {{ "%.2f" | format(bl.atmosphere.temperature_k) }} no {{ "%.6f" | format(flow_dir_x) }} no {{ "%.6f" | format(flow_dir_y) }} no 0.0 no no yes 1 5
 {% elif zname in ["inlet", "farfield"] %}
 /define/boundary-conditions/zone-type {{ zname }} velocity-inlet
-/define/boundary-conditions/velocity-inlet {{ zname }} no no yes yes no {{ "%.4f" | format(bl.velocity_m_s) }} no 0 no {{ "%.6f" | format(flow_dir_x) }} no {{ "%.6f" | format(flow_dir_y) }} no 0 no no yes 5 10
+/define/boundary-conditions/velocity-inlet {{ zname }} no no yes yes no {{ "%.4f" | format(bl.velocity_m_s) }} no 0 no {{ "%.6f" | format(flow_dir_x) }} no {{ "%.6f" | format(flow_dir_y) }} no 0 no no yes 1 5
 {% elif zname == "outlet" and solver_rec.outlet_bc_type == "pressure-outlet" %}
 /define/boundary-conditions/zone-type outlet pressure-outlet
 {% elif zname == "symmetry" %}
@@ -58,7 +60,16 @@
 /solve/set/flux-type ausm
 /solve/set/courant-number 1.5
 {% endif %}
+{% if solver_rec.energy_enabled and flight.mach >= 1.2 %}
+{% if solver_rec.outlet_bc_type == "pressure-far-field" %}
+/solve/initialize/compute-defaults/pressure-far-field outlet
+{% else %}
+/solve/initialize/compute-defaults/pressure-far-field farfield
+{% endif %}
+/solve/initialize/initialize-flow
+{% else %}
 /solve/initialize/hyb-initialization
+{% endif %}
 /solve/iterate {{ flight.iterations }}
 
 ; Per-group and total aerodynamic drag force reports (direction = {{ "%.4f" | format(flow_dir_x) }}, {{ "%.4f" | format(flow_dir_y) }}, 0)

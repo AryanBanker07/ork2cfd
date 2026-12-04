@@ -20,6 +20,8 @@ from ork2cfd.optimize import (
     apply_candidate_to_rocket,
     candidate_from_fin,
     compute_barrowman_cp,
+    compute_flutter_thickness_sensitivity,
+    compute_mach_cone_diagnostics,
     default_bounds_for_fin,
     estimate_cg_from_ork,
     propose_next_bo_candidate,
@@ -54,18 +56,25 @@ def test_barrowman_cp_and_stability_margin_947(synthetic_ork_file: Path) -> None
     assert rep_default.v_flutter_m_s > 0.0
     assert rep_default.flutter_fos is not None
     if sample_947.exists():
-        # 947 baseline booster fin has FOS ~ 1.49 at M=0.80, G=15 GPa -> flagged under default FOS=2
+        # 947 baseline booster fin has swept-centroid FOS < 1.0 at M=0.80 -> flagged under FOS=2
         assert not rep_default.feasible
         assert any("flutter_speed" in v for v in rep_default.violations)
 
-    cfg_relaxed_flutter = FinOptimizationConfig(min_static_margin_cal=2.0, min_flutter_sf=1.0)
+    cfg_relaxed_flutter = FinOptimizationConfig(
+        min_static_margin_cal=2.0,
+        min_flutter_sf=0.7,
+    )
     rep_ok = evaluate_constraints(
         rocket, orig_fin, comp, base_cand, cg_x, cg_src, cfg_relaxed_flutter
     )
     assert rep_ok.feasible
     assert rep_ok.static_margin_cal >= 2.0
 
-    # Mutating thickness must violate the locked-thickness constraint
+    # Mutating thickness must violate locked-thickness when thickness is excluded from active_params
+    cfg_locked_t = FinOptimizationConfig(
+        min_static_margin_cal=2.0,
+        active_params=("root_chord", "tip_chord", "span", "sweep_angle_deg"),
+    )
     bad_thick = FinCandidate(
         cross_section=base_cand.cross_section,
         root_chord=base_cand.root_chord,
@@ -74,9 +83,35 @@ def test_barrowman_cp_and_stability_margin_947(synthetic_ork_file: Path) -> None
         sweep_angle_deg=base_cand.sweep_angle_deg,
         thickness=orig_fin.thickness + 0.001,
     )
-    rep_t = evaluate_constraints(rocket, orig_fin, comp, bad_thick, cg_x, cg_src, cfg)
+    rep_t = evaluate_constraints(rocket, orig_fin, comp, bad_thick, cg_x, cg_src, cfg_locked_t)
     assert not rep_t.feasible
     assert any("thickness_changed" in v for v in rep_t.violations)
+
+    # When thickness IS active (default), thicker fin resolves flutter FOS without violation
+    thickened = FinCandidate(
+        cross_section=base_cand.cross_section,
+        root_chord=base_cand.root_chord,
+        tip_chord=base_cand.tip_chord,
+        span=base_cand.span,
+        sweep_angle_deg=base_cand.sweep_angle_deg,
+        thickness=max(orig_fin.thickness + 0.0035, 0.0065),
+    )
+    rep_thick_ok = evaluate_constraints(rocket, orig_fin, comp, thickened, cg_x, cg_src, cfg)
+    assert not any("thickness_changed" in v for v in rep_thick_ok.violations)
+    assert rep_thick_ok.flutter_fos is not None and rep_thick_ok.flutter_fos >= 2.0
+
+    # Extremely thin (< 0.5 mm) fails geometric thickness_too_small check
+    too_thin = FinCandidate(
+        cross_section=base_cand.cross_section,
+        root_chord=base_cand.root_chord,
+        tip_chord=base_cand.tip_chord,
+        span=base_cand.span,
+        sweep_angle_deg=base_cand.sweep_angle_deg,
+        thickness=0.0002,
+    )
+    rep_thin = evaluate_constraints(rocket, orig_fin, comp, too_thin, cg_x, cg_src, cfg)
+    assert not rep_thin.feasible
+    assert any("thickness_too_small" in v for v in rep_thin.violations)
 
     # Moving CG far aft must violate 2.0 cal static margin
     rep_sm = evaluate_constraints(
@@ -152,6 +187,22 @@ def test_ork_parameterizer_roundtrip_booster_preserves_sustainer_and_thickness(
     assert boost_after.thickness == pytest.approx(boost_fin.thickness, rel=1e-6)
     assert resolve_domain_mode(r947, FinOptimizationConfig()) == DomainMode.SYMMETRY_SECTOR
 
+    # 3. Updating booster thickness updates only booster <thickness> and leaves sustainer untouched
+    thick_boost = FinCandidate(
+        cross_section=FinCrossSection.DOUBLE_WEDGE,
+        root_chord=0.25,
+        tip_chord=0.08,
+        span=0.115,
+        sweep_angle_deg=60.0,
+        thickness=0.0045,
+    )
+    zip_thick = tmp_path / "947_thick.ork"
+    write_modified_ork(sample_947, zip_thick, boost_ids, thick_boost)
+    r947_thick = parse_ork_file(zip_thick)
+    assert r947_thick.stages[0].components[sust_ids[1]].fins[sust_ids[2]] == sust_fin
+    boost_thick_after = r947_thick.stages[1].components[boost_ids[1]].fins[boost_ids[2]]
+    assert boost_thick_after.thickness == pytest.approx(0.0045, rel=1e-6)
+
 
 def test_gp_surrogate_and_constrained_ei(synthetic_ork_file: Path) -> None:
     rocket = parse_ork_file(synthetic_ork_file)
@@ -176,7 +227,7 @@ def test_gp_surrogate_and_constrained_ei(synthetic_ork_file: Path) -> None:
     assert len(samples) == 5
     for c in samples:
         assert c.tip_chord <= c.root_chord
-        assert c.thickness == pytest.approx(base.thickness)
+        assert bounds.thickness[0] <= c.thickness <= bounds.thickness[1]
 
     all_cands = [base, *samples]
     x_train = [c.to_vector(ACTIVE_CONTINUOUS_PARAMS) for c in all_cands]
@@ -203,7 +254,7 @@ def test_gp_surrogate_and_constrained_ei(synthetic_ork_file: Path) -> None:
         seed=11,
     )
     assert nxt.tip_chord <= nxt.root_chord
-    assert nxt.thickness == pytest.approx(base.thickness)
+    assert bounds.thickness[0] <= nxt.thickness <= bounds.thickness[1]
 
 
 def test_run_fin_optimization_947_booster_dry_run_and_resume(tmp_path: Path) -> None:
@@ -230,16 +281,17 @@ def test_run_fin_optimization_947_booster_dry_run_and_resume(tmp_path: Path) -> 
     phases = [e.phase for e in res.evaluations]
     assert phases[0] == "baseline"
     assert phases.count("cross_section_screen") == 0
-    assert phases.count("doe_lhs") == 4
-    assert phases.count("bayesian_ei") == 5
+    assert phases.count("doe_lhs") == 5
+    assert phases.count("bayesian_ei") == 4
 
     orig = parse_ork_file(sample_947)
-    _, _, _, orig_booster_fin = resolve_target_fin(orig, "booster")
+    _, _, orig_booster_comp, orig_booster_fin = resolve_target_fin(orig, "booster")
+    bounds_947 = default_bounds_for_fin(orig_booster_fin, orig_booster_comp, config=cfg)
     orig_booster_cs = orig_booster_fin.cross_section
     for ev in res.evaluations:
-        assert ev.candidate.thickness == pytest.approx(0.003)
         assert ev.candidate.cross_section == orig_booster_cs
         if ev.sim_index > 1:
+            assert bounds_947.thickness[0] <= ev.candidate.thickness <= bounds_947.thickness[1]
             assert ev.stability.feasible
             assert ev.stability.static_margin_cal >= 2.0
             assert ev.stability.flutter_fos is not None and ev.stability.flutter_fos >= 2.0 - 1e-6
@@ -309,7 +361,7 @@ def test_run_fin_optimization_budget_with_verification_slot(
         "doe_lhs",
         "doe_lhs",
         "doe_lhs",
-        "bayesian_ei",
+        "doe_lhs",
         "bayesian_ei",
         "bayesian_ei",
         "bayesian_ei",
@@ -1005,10 +1057,10 @@ def test_user_selectable_and_locked_fin_parameters(
 
     md_text = res_sub.report_md_path.read_text(encoding="utf-8")
     assert "**Optimized Parameters:** `span, sweep_angle_deg`" in md_text
-    assert "**Locked Parameters:** `root_chord, tip_chord, cross_section, thickness`" in md_text
+    assert "**Locked Parameters:** `root_chord, tip_chord, thickness, cross_section`" in md_text
     hist_sub = json.loads(res_sub.history_json_path.read_text(encoding="utf-8"))
     assert hist_sub["active_params"] == ["span", "sweep_angle_deg"]
-    assert hist_sub["locked_params"] == ["root_chord", "tip_chord"]
+    assert hist_sub["locked_params"] == ["root_chord", "tip_chord", "thickness"]
 
     out_root = ET.fromstring(res_sub.optimized_ork_path.read_text(encoding="utf-8"))
     assert float(out_root.findtext(".//trapezoidfinset/rootchord")) == pytest.approx(
@@ -1035,6 +1087,7 @@ def test_user_selectable_and_locked_fin_parameters(
         assert ev.candidate.root_chord == pytest.approx(base_fin.root_chord, abs=1e-6)
         assert ev.candidate.tip_chord == pytest.approx(base_fin.tip_chord, abs=1e-6)
         assert ev.candidate.span == pytest.approx(base_fin.span, abs=1e-6)
+        assert ev.candidate.thickness == pytest.approx(base_fin.thickness, abs=1e-9)
 
     # 3. Cross-section-only optimization (empty active_params + screen_cross_sections)
     res_cs = run_fin_optimization(
@@ -1092,7 +1145,7 @@ def test_user_selectable_and_locked_fin_parameters(
     )
     assert res_cli.exit_code == 0, res_cli.output
     cli_hist = json.loads((cli_dir / "optimization_history.json").read_text(encoding="utf-8"))
-    assert cli_hist["active_params"] == ["span", "sweep_angle_deg"]
+    assert cli_hist["active_params"] == ["span", "sweep_angle_deg", "thickness"]
     assert cli_hist["locked_params"] == ["root_chord", "tip_chord"]
 
     res_bad = runner.invoke(
@@ -1113,7 +1166,7 @@ def test_user_selectable_and_locked_fin_parameters(
             "optimize-fins",
             str(synthetic_ork_file),
             "--lock-params",
-            "root_chord,tip_chord,span,sweep_angle_deg",
+            "root_chord,tip_chord,span,sweep_angle_deg,thickness",
             "--dry-run",
         ],
     )
@@ -1126,11 +1179,15 @@ def test_fin_flutter_formula_fos_default_and_editable_params(
 ) -> None:
     import json
 
-    from ork2cfd.optimize.constraints import compute_fin_flutter_speed
+    from ork2cfd.optimize.constraints import (
+        compute_fin_flutter_speed,
+        compute_fin_flutter_terms,
+    )
     from ork2cfd.physics.atmosphere import compute_atmosphere
 
-    # 1. Exact agreement with uploaded NACA TN 4197 equation & default FOS == 2.0
+    # 1. Exact agreement with updated NACA TN 4197 / Bennett (PoF #615/#617) & default FOS == 2.0
     assert FinOptimizationConfig().min_flutter_sf == pytest.approx(2.0)
+    assert FinOptimizationConfig().flutter_epsilon_mode == "swept_centroid"
 
     cand = FinCandidate(
         cross_section=FinCrossSection.SQUARE,
@@ -1142,16 +1199,63 @@ def test_fin_flutter_formula_fos_default_and_editable_params(
     )
     alt = 500.0
     g_pa = 15.0e9
+    p0 = 101325.0
     atmo = compute_atmosphere(alt)
     ar = (cand.span**2) / (0.5 * (cand.root_chord + cand.tip_chord) * cand.span)
     lam = cand.tip_chord / cand.root_chord
     tc = cand.thickness / cand.root_chord
-    expected_vf = atmo.speed_of_sound_m_s * math.sqrt(
-        g_pa / ((1.337 * (ar**3) * atmo.pressure_pa * (lam + 1.0)) / (2.0 * (ar + 2.0) * (tc**3)))
+    m = cand.sweep_length
+    cx = (
+        cand.root_chord**2
+        + cand.root_chord * cand.tip_chord
+        + cand.tip_chord**2
+        + m * (cand.root_chord + 2.0 * cand.tip_chord)
+    ) / (3.0 * (cand.root_chord + cand.tip_chord))
+    eps_swept = cx / cand.root_chord - 0.25
+    y_swept = (24.0 * eps_swept * 1.4 * p0) / math.pi
+    expected_vf_swept = atmo.speed_of_sound_m_s * math.sqrt(
+        g_pa
+        / (
+            (y_swept * (ar**3) / ((tc**3) * (ar + 2.0)))
+            * ((lam + 1.0) / 2.0)
+            * (atmo.pressure_pa / p0)
+        )
     )
-    assert compute_fin_flutter_speed(cand, alt, g_pa) == pytest.approx(expected_vf, rel=1e-9)
+    assert compute_fin_flutter_speed(cand, alt, g_pa) == pytest.approx(expected_vf_swept, rel=1e-9)
+    cx_out, eps_out, y_out = compute_fin_flutter_terms(cand, "swept_centroid")
+    assert cx_out == pytest.approx(cx, rel=1e-9)
+    assert eps_out == pytest.approx(eps_swept, rel=1e-9)
+    assert y_out == pytest.approx(y_swept, rel=1e-9)
 
-    # 2. Custom FOS=2.5 is enforced on every proposed candidate; report & CSV include flutter_fos
+    # Symmetric mode fixes eps = 0.25 -> Y = 24 * 0.25 * 1.4 * P0 / pi (270.92 kPa)
+    y_sym = (24.0 * 0.25 * 1.4 * p0) / math.pi
+    expected_vf_sym = atmo.speed_of_sound_m_s * math.sqrt(
+        g_pa
+        / (
+            (y_sym * (ar**3) / ((tc**3) * (ar + 2.0)))
+            * ((lam + 1.0) / 2.0)
+            * (atmo.pressure_pa / p0)
+        )
+    )
+    assert compute_fin_flutter_speed(cand, alt, g_pa, epsilon_mode="symmetric") == pytest.approx(
+        expected_vf_sym, rel=1e-9
+    )
+
+    # Verify John K. Bennett PoF #615 worked example (cr=7.5", ct=2.5", b=3", m=4.285")
+    bennett_fin = FinCandidate(
+        cross_section=FinCrossSection.SQUARE,
+        root_chord=7.5 * 0.0254,
+        tip_chord=2.5 * 0.0254,
+        span=3.0 * 0.0254,
+        sweep_angle_deg=math.degrees(math.atan2(4.285, 3.0)),
+        thickness=0.125 * 0.0254,
+    )
+    b_cx, b_eps, b_y = compute_fin_flutter_terms(bennett_fin, "swept_centroid")
+    assert b_cx / 0.0254 == pytest.approx(4.49375, rel=1e-4)
+    assert b_eps == pytest.approx(0.34917, rel=1e-3)
+    assert b_y / 6894.757 == pytest.approx(54.88, rel=1e-3)
+
+    # 2. Custom FOS=2.5 is enforced on proposed candidates; report & CSV include FOS & formula
     res_strict = run_fin_optimization(
         synthetic_ork_file,
         tmp_path / "strict_fos",
@@ -1168,15 +1272,18 @@ def test_fin_flutter_formula_fos_default_and_editable_params(
     )
     for ev in res_strict.evaluations:
         assert ev.stability.flutter_fos is not None
+        assert ev.stability.flutter_epsilon is not None
         if ev.sim_index > 1:
             assert ev.stability.feasible
             assert ev.stability.flutter_fos >= 2.5 - 1e-6
 
     csv_header = res_strict.summary_csv_path.read_text(encoding="utf-8").splitlines()[0]
     assert "flutter_fos" in csv_header
+    assert "flutter_epsilon" in csv_header
     md_text = res_strict.report_md_path.read_text(encoding="utf-8")
     assert "V_f >= 2.50" in md_text
     assert "Flutter FOS ($V_f / V$)" in md_text
+    assert "Y = 24 * ε * k * P_o / π" in md_text
 
     # 3. FOS=0 disables flutter constraint
     rocket = parse_ork_file(synthetic_ork_file)
@@ -1211,14 +1318,19 @@ def test_fin_flutter_formula_fos_default_and_editable_params(
             "2.2",
             "--shear-modulus-gpa",
             "20.0",
+            "--flutter-epsilon-mode",
+            "symmetric",
             "--dry-run",
             "--no-cad",
         ],
     )
     assert res_cli.exit_code == 0, res_cli.output
+    assert "Fin Flutter Model (Updated NACA TN 4197" in res_cli.output
     hist = json.loads((cli_out / "optimization_history.json").read_text(encoding="utf-8"))
     assert hist["min_flutter_sf"] == pytest.approx(2.2)
     assert hist["fin_shear_modulus_pa"] == pytest.approx(20.0e9)
+    assert hist["flutter_epsilon_mode"] == "symmetric"
+    assert "Y = 24 * ε * k * P_o / π" in hist["flutter_formula"]
 
     assert (
         runner.invoke(
@@ -1234,3 +1346,625 @@ def test_fin_flutter_formula_fos_default_and_editable_params(
         ).exit_code
         != 0
     )
+
+
+def test_thickness_optimization_and_cli_bounds(synthetic_ork_file: Path, tmp_path: Path) -> None:
+    import json
+
+    from ork2cfd.exceptions import Ork2CfdError
+
+    assert "thickness" in ACTIVE_CONTINUOUS_PARAMS
+
+    rocket = parse_ork_file(synthetic_ork_file)
+    _ids, _st, comp, base_fin = resolve_target_fin(rocket, "booster")
+
+    with pytest.raises(Ork2CfdError, match="Minimum fin thickness"):
+        default_bounds_for_fin(base_fin, comp, FinOptimizationConfig(min_thickness_m=0.0002))
+    with pytest.raises(Ork2CfdError, match="Invalid fin thickness bounds"):
+        default_bounds_for_fin(
+            base_fin,
+            comp,
+            FinOptimizationConfig(min_thickness_m=0.008, max_thickness_m=0.004),
+        )
+
+    # Active thickness with custom [2.0 mm, 6.0 mm] bounds varies thickness and persists in .ork
+    opt_dir = tmp_path / "thick_opt"
+    res = run_fin_optimization(
+        synthetic_ork_file,
+        opt_dir,
+        config=FinOptimizationConfig(
+            max_sims=7,
+            active_params=("root_chord", "tip_chord", "span", "sweep_angle_deg", "thickness"),
+            min_static_margin_cal=1.5,
+            min_thickness_m=0.002,
+            max_thickness_m=0.006,
+            dry_run=True,
+            export_best_cad=False,
+        ),
+    )
+    thicknesses = {round(ev.candidate.thickness, 6) for ev in res.evaluations}
+    assert len(thicknesses) >= 2
+    for ev in res.evaluations[1:]:
+        assert 0.002 - 1e-9 <= ev.candidate.thickness <= 0.006 + 1e-9
+    md_text = res.report_md_path.read_text(encoding="utf-8")
+    assert "**Fin Thickness Bounds:** `[2.00, 6.00] mm`" in md_text
+    assert "**Fixed Fin Thickness:**" not in md_text
+
+    opt_rocket = parse_ork_file(res.optimized_ork_path)
+    _, _, _, opt_fin = resolve_target_fin(opt_rocket, "booster")
+    assert opt_fin.thickness == pytest.approx(res.best_eval.candidate.thickness, rel=1e-5)
+
+    # CLI custom bounds & explicit lock
+    runner = CliRunner()
+    cli_custom = tmp_path / "cli_thick_bounds"
+    res_bounds = runner.invoke(
+        cli_main,
+        [
+            "optimize-fins",
+            str(synthetic_ork_file),
+            "-o",
+            str(cli_custom),
+            "--max-sims",
+            "6",
+            "--min-sm",
+            "1.5",
+            "--min-thickness-mm",
+            "2.2",
+            "--max-thickness-mm",
+            "5.5",
+            "--dry-run",
+            "--no-cad",
+        ],
+    )
+    assert res_bounds.exit_code == 0, res_bounds.output
+    hist = json.loads((cli_custom / "optimization_history.json").read_text(encoding="utf-8"))
+    assert "thickness" in hist["active_params"]
+    assert hist["bounds"]["thickness"] == pytest.approx([0.0022, 0.0055], rel=1e-6)
+
+    cli_locked = tmp_path / "cli_thick_locked"
+    res_lock = runner.invoke(
+        cli_main,
+        [
+            "optimize-fins",
+            str(synthetic_ork_file),
+            "-o",
+            str(cli_locked),
+            "--max-sims",
+            "5",
+            "--min-sm",
+            "1.5",
+            "--lock-params",
+            "thickness",
+            "--dry-run",
+            "--no-cad",
+        ],
+    )
+    assert res_lock.exit_code == 0, res_lock.output
+    hist_lock = json.loads((cli_locked / "optimization_history.json").read_text(encoding="utf-8"))
+    assert "thickness" in hist_lock["locked_params"]
+    assert "Thickness Locked" in " ".join(res_lock.output.split())
+
+    assert (
+        runner.invoke(
+            cli_main,
+            ["optimize-fins", str(synthetic_ork_file), "--min-thickness-mm", "0.2", "--dry-run"],
+        ).exit_code
+        != 0
+    )
+    assert (
+        runner.invoke(
+            cli_main,
+            [
+                "optimize-fins",
+                str(synthetic_ork_file),
+                "--min-thickness-mm",
+                "4.0",
+                "--max-thickness-mm",
+                "2.0",
+                "--dry-run",
+            ],
+        ).exit_code
+        != 0
+    )
+
+
+def test_wave4_nested_motormount_empty_stage_isolated_target_and_plot(tmp_path: Path) -> None:
+    from ork2cfd.optimize.models import SimEvaluation, StabilityReport
+    from ork2cfd.optimize.plots import render_optimization_cd_plot
+
+    # 1. Nested <innertube><motormount><motor> inside an .ork with a leading empty <stage>
+    xml_template = """<?xml version="1.0" encoding="utf-8"?>
+<openrocket version="1.9"><rocket><name>Wave4TwoStage</name><subcomponents>
+  <stage><name>EmptyStage</name></stage>
+  <stage><name>Sustainer</name><subcomponents>
+    <nosecone><name>Nose</name><length>0.30</length><shape>conical</shape>
+      <aftradius>0.05</aftradius></nosecone>
+    <bodytube><name>S1Body</name><length>0.70</length><radius>0.05</radius>
+      <overridemass>3.0</overridemass>
+      <subcomponents><trapezoidfinset><name>S1Fins</name><fincount>4</fincount>
+        <position type="bottom">0.0</position><rootchord>0.18</rootchord><tipchord>0.06</tipchord>
+        <height>0.08</height><sweeplength>0.08</sweeplength><thickness>0.005</thickness>
+      </trapezoidfinset></subcomponents></bodytube>
+  </subcomponents></stage>
+  <stage><name>Booster</name><subcomponents>
+    <bodytube><name>S2Body</name><length>0.80</length><radius>0.05</radius>
+      <overridemass>2.0</overridemass>
+      <subcomponents>
+        <trapezoidfinset><name>S2Fins</name><fincount>4</fincount>
+          <position type="bottom">0.0</position><rootchord>0.24</rootchord><tipchord>0.09</tipchord>
+          <height>0.12</height><sweeplength>0.12</sweeplength><thickness>0.005</thickness>
+        </trapezoidfinset>
+        {inner_block}
+      </subcomponents></bodytube>
+  </subcomponents></stage>
+</subcomponents></rocket></openrocket>
+"""
+    no_motor = tmp_path / "no_motor.ork"
+    no_motor.write_text(xml_template.format(inner_block=""), encoding="utf-8")
+    with_nested_motor = tmp_path / "with_motor.ork"
+    with_nested_motor.write_text(
+        xml_template.format(
+            inner_block=(
+                "<innertube><name>MMT</name><length>0.60</length>"
+                "<position type='bottom'>0.0</position><subcomponents>"
+                "<motormount><overhang>0.02</overhang><motor><diameter>0.075</diameter>"
+                "<length>0.55</length></motor></motormount></subcomponents></innertube>"
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    cg_bare, src_bare = estimate_cg_from_ork(no_motor, "all")
+    cg_motor, src_motor = estimate_cg_from_ork(with_nested_motor, "all")
+    assert src_bare == "ork_xml_mass_estimate" and src_motor == "ork_xml_mass_estimate"
+    assert cg_motor > cg_bare + 0.15
+
+    # 2. stage_selection="stage_2" combined with target_fin_stage="stage_2" + empty stage write
+    cfg = FinOptimizationConfig(
+        max_sims=5,
+        stage_selection="stage_2",
+        target_fin_stage="stage_2",
+        min_static_margin_cal=0.5,
+        min_flutter_sf=0.0,
+        dry_run=True,
+        export_best_cad=False,
+    )
+    res = run_fin_optimization(with_nested_motor, tmp_path / "opt_s2", config=cfg)
+    assert len(res.evaluations) == 5
+    re_parsed = parse_ork_file(res.optimized_ork_path)
+    assert re_parsed.stages[1].components[0].fins[0].root_chord == pytest.approx(
+        res.best_eval.candidate.root_chord, rel=1e-5
+    )
+
+    # 3. Partial max_thickness_m below baseline fin thickness auto-adjusts min bound safely
+    _ids, _st, comp_b, fin_b = resolve_target_fin(re_parsed, "booster")
+    bounds_tight = default_bounds_for_fin(
+        fin_b,
+        comp_b,
+        FinOptimizationConfig(max_thickness_m=0.002),
+    )
+    assert 0.0005 <= bounds_tight.thickness[0] < bounds_tight.thickness[1] <= 0.002 + 1e-9
+
+    # 4. Plot renderer works cleanly with infeasible baseline & overhanging swept planform
+    ev_bad = SimEvaluation(
+        sim_index=1,
+        phase="baseline",
+        candidate=FinCandidate(FinCrossSection.SQUARE, 0.20, 0.12, 0.12, 65.0, 0.004),
+        stability=StabilityReport(2.0, 1.5, "xml", 8.0, 1.0, 350.0, False),
+        cd_total=0.35,
+    )
+    ev_good = SimEvaluation(
+        sim_index=2,
+        phase="doe_lhs",
+        candidate=FinCandidate(FinCrossSection.SQUARE, 0.22, 0.08, 0.14, -15.0, 0.004),
+        stability=StabilityReport(2.0, 1.5, "xml", 8.0, 2.5, 450.0, True),
+        cd_total=0.45,
+    )
+    out_png = render_optimization_cd_plot(
+        [ev_bad, ev_good],
+        tmp_path / "cd_plot.png",
+        rocket_name="TestRkt",
+        target_stage_name="Booster",
+        min_sm_cal=2.0,
+    )
+    assert out_png.exists() and out_png.stat().st_size > 1000
+
+
+def test_manual_bounds_all_params_and_cli_flags(
+    synthetic_ork_file: Path,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from click.testing import CliRunner
+
+    from ork2cfd.cli import main as cli_main
+    from ork2cfd.exceptions import Ork2CfdError
+    from ork2cfd.optimize import (
+        FinOptimizationConfig,
+        default_bounds_for_fin,
+        resolve_target_fin,
+        run_fin_optimization,
+    )
+    from ork2cfd.parser import parse_ork_file
+
+    rocket = parse_ork_file(synthetic_ork_file)
+    _ids, _st, comp, fin = resolve_target_fin(rocket, "sustainer")
+
+    # 1. Explicit manual overrides on all 5 continuous parameters
+    cfg_manual = FinOptimizationConfig(
+        min_root_chord_m=0.140,
+        max_root_chord_m=0.195,
+        min_tip_chord_m=0.050,
+        max_tip_chord_m=0.095,
+        min_span_m=0.075,
+        max_span_m=0.115,
+        min_sweep_angle_deg=20.0,
+        max_sweep_angle_deg=55.0,
+        min_thickness_m=0.0025,
+        max_thickness_m=0.0055,
+    )
+    b = default_bounds_for_fin(fin, comp, cfg_manual)
+    assert b.root_chord == pytest.approx((0.140, 0.195))
+    assert b.tip_chord == pytest.approx((0.050, 0.095))
+    assert b.span == pytest.approx((0.075, 0.115))
+    assert b.sweep_angle_deg == pytest.approx((20.0, 55.0))
+    assert b.thickness == pytest.approx((0.0025, 0.0055))
+
+    # 2. Invalid manual bounds fail loudly
+    with pytest.raises(Ork2CfdError, match="root chord"):
+        default_bounds_for_fin(
+            fin, comp, FinOptimizationConfig(min_root_chord_m=0.20, max_root_chord_m=0.15)
+        )
+    with pytest.raises(Ork2CfdError, match="tip chord"):
+        default_bounds_for_fin(
+            fin, comp, FinOptimizationConfig(min_tip_chord_m=0.18, max_root_chord_m=0.15)
+        )
+
+    # 3. End-to-end dry-run optimization obeys all manual bounds & CLI manual bound flags
+    opt_cfg = FinOptimizationConfig(
+        max_sims=5,
+        min_static_margin_cal=0.5,
+        min_flutter_sf=0.0,
+        min_root_chord_m=0.130,
+        max_root_chord_m=0.185,
+        min_tip_chord_m=0.045,
+        max_tip_chord_m=0.090,
+        min_span_m=0.075,
+        max_span_m=0.110,
+        min_sweep_angle_deg=22.0,
+        max_sweep_angle_deg=52.0,
+        min_thickness_m=0.0025,
+        max_thickness_m=0.0045,
+        dry_run=True,
+        export_best_cad=False,
+    )
+    res = run_fin_optimization(synthetic_ork_file, tmp_path / "manual_opt", config=opt_cfg)
+    assert res.analytic_preopt is not None
+    assert res.analytic_preopt.engine == "ork2cfd_analytic"
+    for ev in res.evaluations[1:]:
+        c = ev.candidate
+        assert 0.130 - 1e-6 <= c.root_chord <= 0.185 + 1e-6
+        assert 0.045 - 1e-6 <= c.tip_chord <= 0.090 + 1e-6
+        assert 0.075 - 1e-6 <= c.span <= 0.110 + 1e-6
+        assert 22.0 - 1e-4 <= c.sweep_angle_deg <= 52.0 + 1e-4
+        assert 0.0025 - 1e-6 <= c.thickness <= 0.0045 + 1e-6
+
+    runner = CliRunner()
+    cli_out = tmp_path / "cli_bounds"
+    cli_res = runner.invoke(
+        cli_main,
+        [
+            "optimize-fins",
+            str(synthetic_ork_file),
+            "--output",
+            str(cli_out),
+            "--max-sims",
+            "4",
+            "--min-sm",
+            "0.5",
+            "--min-flutter-fos",
+            "0",
+            "--min-root-mm",
+            "135",
+            "--max-root-mm",
+            "190",
+            "--min-tip-mm",
+            "50",
+            "--max-tip-mm",
+            "85",
+            "--min-span-mm",
+            "80",
+            "--max-span-mm",
+            "110",
+            "--min-sweep-deg",
+            "20",
+            "--max-sweep-deg",
+            "55",
+            "--no-analytic-preopt",
+            "--dry-run",
+            "--no-cad",
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    hist = json.loads((cli_out / "optimization_history.json").read_text(encoding="utf-8"))
+    assert hist["analytic_preopt"] is None
+    assert hist["config_signature"]["min_root_chord_m"] == pytest.approx(0.135)
+    assert hist["config_signature"]["use_analytic_preopt"] is False
+
+    bad_cli = runner.invoke(
+        cli_main,
+        [
+            "optimize-fins",
+            str(synthetic_ork_file),
+            "--min-root-mm",
+            "200",
+            "--max-root-mm",
+            "150",
+            "--dry-run",
+        ],
+    )
+    assert bad_cli.exit_code != 0
+
+
+def test_openrocket_preopt_and_banana29_primary_rocket(tmp_path: Path) -> None:
+    import json
+
+    from ork2cfd.optimize import (
+        FinOptimizationConfig,
+        apply_candidate_to_rocket,
+        default_bounds_for_fin,
+        detect_openrocket_installation,
+        estimate_cg_from_ork,
+        find_analytic_optimal_candidate,
+        resolve_target_fin,
+        run_fin_optimization,
+        run_openrocket_preopt,
+    )
+    from ork2cfd.optimize.constraints import evaluate_constraints
+    from ork2cfd.parser import parse_ork_file
+    from tests.conftest import MAIN_TEST_ORK
+
+    if not MAIN_TEST_ORK.exists():
+        pytest.skip(f"Primary test .ork not found: {MAIN_TEST_ORK}")
+
+    rkt_full = parse_ork_file(MAIN_TEST_ORK)
+    assert rkt_full.name == "banana_29_11_26"
+    assert rkt_full.stage_count == 2
+
+    rkt_s1 = rkt_full.select_stages("stage_1")
+    tids, _st, pcomp, fin = resolve_target_fin(rkt_s1, "sustainer")
+    cfg = FinOptimizationConfig(
+        max_sims=5,
+        stage_selection="stage_1",
+        target_fin_stage="sustainer",
+        mach=0.80,
+        min_static_margin_cal=1.5,
+        dry_run=False,
+        export_best_cad=False,
+    )
+    cg_x, cg_src = estimate_cg_from_ork(MAIN_TEST_ORK, "stage_1")
+    bounds = default_bounds_for_fin(fin, pcomp, cfg)
+
+    def _ffn(c):
+        return evaluate_constraints(
+            apply_candidate_to_rocket(rkt_s1, tids, c),
+            fin,
+            pcomp,
+            c,
+            cg_x,
+            cg_src,
+            cfg,
+        )
+
+    # 1. Pure-Python fallback multi-variable search always works cleanly
+    py_pre = find_analytic_optimal_candidate(rkt_s1, fin, tids, bounds, _ffn, cfg)
+    assert py_pre.engine == "ork2cfd_analytic"
+    assert py_pre.evaluations >= 50
+    assert py_pre.best_cd <= py_pre.baseline_cd + 1e-6
+    assert _ffn(py_pre.best_candidate).feasible
+
+    # 2. Headless OpenRocket pre-optimization when OpenRocket JAR + JPype are installed
+    jar_path, jvm_path = detect_openrocket_installation()
+    or_pre = run_openrocket_preopt(
+        MAIN_TEST_ORK, rkt_s1, fin, pcomp, bounds, _ffn, cfg, cg_x, cg_src
+    )
+    assert _ffn(or_pre.best_candidate).feasible
+    if jar_path is not None and jvm_path is not None:
+        assert or_pre.engine.startswith("openrocket")
+        assert or_pre.fallback_reason is None
+        assert or_pre.best_cd <= or_pre.baseline_cd + 1e-6
+
+    # 3. End-to-end optimizer seeds Sim 2 (doe_lhs) with the pre-optimized candidate
+    from ork2cfd.optimize.surrogate import estimate_analytic_drag
+
+    def _mock_cfd_eval(
+        _sim_idx: int,
+        _phase: str,
+        cand_rkt,
+        _cand,
+        _sim_dir: Path,
+        ev_cfg: FinOptimizationConfig,
+        _hi: bool,
+    ):
+        cd_tot, cd_f = estimate_analytic_drag(cand_rkt, cand_rkt.all_fins[-1], ev_cfg)
+        return cd_tot, cd_f, cd_tot * 100.0, 25.0, 120000
+
+    res = run_fin_optimization(
+        MAIN_TEST_ORK,
+        tmp_path / "banana29_opt",
+        config=cfg,
+        evaluator=_mock_cfd_eval,
+    )
+    assert len(res.evaluations) == 5
+    assert res.analytic_preopt is not None
+    sim2 = res.evaluations[1]
+    assert sim2.phase == "doe_lhs"
+    ap_cand = res.analytic_preopt.best_candidate
+    assert sim2.candidate.root_chord == pytest.approx(ap_cand.root_chord, abs=1e-5)
+    assert sim2.candidate.tip_chord == pytest.approx(ap_cand.tip_chord, abs=1e-5)
+    assert sim2.candidate.span == pytest.approx(ap_cand.span, abs=1e-5)
+    hist = json.loads(res.history_json_path.read_text(encoding="utf-8"))
+    assert hist["analytic_preopt"]["engine"] == res.analytic_preopt.engine
+    report_txt = res.report_md_path.read_text(encoding="utf-8")
+    assert "Pre-CFD Analytical / OpenRocket Search" in report_txt
+
+
+def test_max_taper_ratio_constraint_and_cli(
+    synthetic_ork_file: Path,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    rocket = parse_ork_file(synthetic_ork_file)
+    _ids, _st, comp, orig_fin = resolve_target_fin(rocket, "booster")
+    cg_x, cg_src = estimate_cg_from_ork(synthetic_ork_file, "all")
+
+    high_taper = FinCandidate(
+        cross_section=FinCrossSection.SQUARE,
+        root_chord=0.20,
+        tip_chord=0.14,  # lambda = 0.70 > 0.50
+        span=0.10,
+        sweep_angle_deg=45.0,
+        thickness=0.006,
+    )
+    rep_fail = evaluate_constraints(
+        rocket,
+        orig_fin,
+        comp,
+        high_taper,
+        cg_x,
+        cg_src,
+        FinOptimizationConfig(min_static_margin_cal=1.0, min_flutter_sf=0.0, max_taper_ratio=0.5),
+    )
+    assert not rep_fail.feasible
+    assert any("taper_ratio_exceeds_max" in v for v in rep_fail.violations)
+
+    runner = CliRunner()
+    cli_out = tmp_path / "cli_taper"
+    res_cli = runner.invoke(
+        cli_main,
+        [
+            "optimize-fins",
+            str(synthetic_ork_file),
+            "-o",
+            str(cli_out),
+            "--max-sims",
+            "5",
+            "--min-sm",
+            "1.2",
+            "--min-flutter-fos",
+            "2.0",
+            "--max-taper-ratio",
+            "0.5",
+            "--dry-run",
+            "--no-cad",
+        ],
+    )
+    assert res_cli.exit_code == 0, res_cli.output
+    hist = json.loads((cli_out / "optimization_history.json").read_text(encoding="utf-8"))
+    assert hist["max_taper_ratio"] == pytest.approx(0.5)
+    for ev in hist["evaluations"][1:]:
+        c = ev["candidate"]
+        assert c["tip_chord"] / c["root_chord"] <= 0.5001
+        assert ev["stability"]["feasible"] is True
+        assert ev["stability"]["flutter_fos"] >= 2.0 - 1e-3
+
+
+def test_overhang_diagnostics_profile_verify_and_multistage_sm(
+    synthetic_ork_file: Path,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    rocket = parse_ork_file(synthetic_ork_file)
+    _ids, _st, comp, orig_fin = resolve_target_fin(rocket, "booster")
+    cg_x, cg_src = estimate_cg_from_ork(synthetic_ork_file, "all")
+
+    # Overhang = span*tan(70) + tip - root = 100*2.747 + 100 - 150 = +224.7 mm > 50 mm
+    overhanging = FinCandidate(
+        cross_section=FinCrossSection.SQUARE,
+        root_chord=0.15,
+        tip_chord=0.10,
+        span=0.10,
+        sweep_angle_deg=70.0,
+        thickness=0.006,
+    )
+    rep_ov = evaluate_constraints(
+        rocket,
+        orig_fin,
+        comp,
+        overhanging,
+        cg_x,
+        cg_src,
+        FinOptimizationConfig(
+            min_static_margin_cal=0.5,
+            min_flutter_sf=0.0,
+            max_aft_overhang_m=0.05,
+        ),
+    )
+    assert not rep_ov.feasible
+    assert any("aft_overhang_exceeds_max" in v for v in rep_ov.violations)
+
+    # Mach-cone diagnostics at Mach 1.75 (acos(1/1.75) = 55.15 deg)
+    sub_le = compute_mach_cone_diagnostics(1.75, 68.0)
+    assert sub_le.mach_cone_sweep_deg == pytest.approx(55.15, abs=0.02)
+    assert sub_le.is_subsonic_leading_edge is True
+    assert sub_le.normal_mach < 1.0
+
+    sup_le = compute_mach_cone_diagnostics(1.75, 40.0)
+    assert sup_le.is_subsonic_leading_edge is False
+    assert sup_le.normal_mach > 1.0
+
+    # G_E sensitivity decreases strictly monotonically as G_E increases
+    sens = compute_flutter_thickness_sensitivity(
+        overhanging, mach=1.75, altitude_m=4000.0, target_fos=2.0
+    )
+    assert [s.shear_modulus_gpa for s in sens] == [15.0, 12.0, 8.0, 5.3]
+    assert (
+        sens[0].required_thickness_mm
+        < sens[1].required_thickness_mm
+        < sens[2].required_thickness_mm
+        < sens[3].required_thickness_mm
+    )
+
+    # Multi-stage Stage 1 opt with verify_cross_sections + coupled full-stack SM audit
+    sample_947 = Path("sample orks/finalfinal947.ork")
+    target_ork = sample_947 if sample_947.exists() else synthetic_ork_file
+    stage_sel = "stage_1" if sample_947.exists() else "all"
+
+    def _mock_eval(sim_idx, phase, _rocket, cand, _sim_dir, _cfg, high_fidelity):
+        cs_pen = 0.0 if cand.cross_section == FinCrossSection.AIRFOIL else 0.05
+        cd = 0.45 + cs_pen + 0.1 * cand.span
+        return cd, 0.10 + cs_pen, cd * 500.0, 25.0, 150000
+
+    out_vp = tmp_path / "verify_profiles_opt"
+    cfg_vp = FinOptimizationConfig(
+        max_sims=10,
+        stage_selection=stage_sel,
+        target_fin_stage="sustainer",
+        mach=1.75,
+        altitude_m=4000.0,
+        min_static_margin_cal=1.5,
+        min_flutter_sf=2.0,
+        max_taper_ratio=0.5,
+        max_aft_overhang_m=0.20,
+        verify_final=True,
+        verify_cross_sections=(FinCrossSection.DOUBLE_WEDGE, FinCrossSection.AIRFOIL),
+        export_best_cad=False,
+    )
+    res_vp = run_fin_optimization(target_ork, out_vp, config=cfg_vp, evaluator=_mock_eval)
+    assert len(res_vp.evaluations) == 10
+    vp_phases = [e.phase for e in res_vp.evaluations]
+    assert vp_phases.count("verify_profile") == 2
+    assert res_vp.best_eval.candidate.cross_section == FinCrossSection.AIRFOIL
+    if sample_947.exists():
+        assert res_vp.coupled_full_stack_sm_cal is not None
+    md_text = res_vp.report_md_path.read_text(encoding="utf-8")
+    assert "Supersonic Leading-Edge Mach-Cone Diagnostic" in md_text
+    assert "Composite Shear Modulus ($G_E$) Thickness Sizing" in md_text
+    hist_vp = json.loads(res_vp.history_json_path.read_text(encoding="utf-8"))
+    assert hist_vp["max_aft_overhang_m"] == pytest.approx(0.20)
+    assert hist_vp["verify_cross_sections"] == ["double_wedge", "airfoil"]
+
+

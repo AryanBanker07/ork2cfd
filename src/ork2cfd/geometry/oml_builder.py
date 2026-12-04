@@ -18,7 +18,7 @@ from OCP.BRepGProp import BRepGProp
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
 from OCP.BRepTools import BRepTools_ReShape
 from OCP.GeomAPI import GeomAPI_Interpolate
-from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf
+from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TColgp import TColgp_HArray1OfPnt
@@ -185,6 +185,16 @@ def _revolve_spans_mm(
                 for idx, (px, py) in enumerate(dedup, start=1):
                     arr.SetValue(idx, gp_Pnt(px, py, 0.0))
                 interp = GeomAPI_Interpolate(arr, False, 1e-4)
+                if dedup[0][1] < 1e-4 and dedup[-1][0] > dedup[0][0]:
+                    dx_end = dedup[-1][0] - dedup[-2][0]
+                    dr_end = dedup[-1][1] - dedup[-2][1]
+                    mag = math.hypot(dx_end, dr_end)
+                    if mag > 1e-6:
+                        interp.Load(
+                            gp_Vec(0.0, 1.0, 0.0),
+                            gp_Vec(dx_end / mag, dr_end / mag, 0.0),
+                            False,
+                        )
                 interp.Perform()
                 if interp.IsDone():
                     wire_maker.Add(BRepBuilderAPI_MakeEdge(interp.Curve()).Edge())
@@ -318,16 +328,48 @@ def _apply_root_fillets_safe(
     body_r_max_mm = rocket.max_radius * SCALE_M_TO_MM
 
     try:
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.GeomAbs import (
+            GeomAbs_Cone,
+            GeomAbs_Cylinder,
+            GeomAbs_Sphere,
+            GeomAbs_SurfaceOfRevolution,
+            GeomAbs_Torus,
+        )
+        from OCP.TopExp import TopExp
+        from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+
+        axisymmetric_types = (
+            GeomAbs_Cylinder,
+            GeomAbs_Cone,
+            GeomAbs_SurfaceOfRevolution,
+            GeomAbs_Sphere,
+            GeomAbs_Torus,
+        )
+        ef_map = TopTools_IndexedDataMapOfShapeListOfShape()
+        TopExp.MapShapesAndAncestors_s(oml_shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
+
         fillet = BRepFilletAPI_MakeFillet(oml_shape)
-        exp = TopExp_Explorer(oml_shape, TopAbs_EDGE)
         candidate_count = 0
-        while exp.More():
-            edge = TopoDS.Edge_s(exp.Current())
+        for idx in range(1, ef_map.Extent() + 1):
+            edge = TopoDS.Edge_s(ef_map.FindKey(idx))
+            adj = ef_map.FindFromIndex(idx)
+            if adj.Extent() != 2:
+                continue
+            f1 = TopoDS.Face_s(adj.First())
+            f2 = TopoDS.Face_s(adj.Last())
+            if f1.IsSame(f2):
+                continue
+
+            t1 = BRepAdaptor_Surface(f1).GetType() in axisymmetric_types
+            t2 = BRepAdaptor_Surface(f2).GetType() in axisymmetric_types
+            if t1 == t2:
+                continue
+
             props = GProp_GProps()
             BRepGProp.LinearProperties_s(edge, props)
             c = props.CentreOfMass()
             radial_dist = math.hypot(c.Y(), c.Z())
-            # Heuristic: edges near body surface with length > 5 mm are likely fin roots
             if (
                 radial_dist <= body_r_max_mm * 1.15
                 and radial_dist >= 2.0
@@ -335,7 +377,6 @@ def _apply_root_fillets_safe(
             ):
                 fillet.Add(r_mm, edge)
                 candidate_count += 1
-            exp.Next()
 
         if candidate_count == 0:
             return oml_shape

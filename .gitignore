@@ -35,6 +35,32 @@ outputs/
 *.trn
 *.log
 cleanup-fluent-*.bat
+*.work
+*.mp4
+*.cse
+*.jou
+hs_err_pid*.log
+replay_pid*.log
+libudf/
+cfd_summary.json
+aero_results.csv
+hdf5_force_split.json
+mesh_convergence.json
+optimization_history.json
+optimization_summary.csv
+ork2cfd_package_meta.json
+
+# LaTeX build artifacts
+*.aux
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# Local rocket models (keep tracked test fixtures only)
+sample orks/*.ork
+!sample orks/finalfinal947.ork
 
 # IDE / OS
 .vscode/

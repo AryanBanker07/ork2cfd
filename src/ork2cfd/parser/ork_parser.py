@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gzip
 import io
+import math
+import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -27,26 +29,34 @@ _FIN_TAGS = frozenset({"trapezoidfinset", "ellipticalfinset", "freeformfinset", 
 
 
 def _clean_float(val_str: str | None, default: float = 0.0) -> float:
-    """Parse a float value from OpenRocket XML, stripping any 'auto' prefix."""
+    """Parse a finite float value from OpenRocket XML, stripping any 'auto' prefix."""
     if val_str is None:
         return default
-    cleaned = val_str.replace("auto", "").strip()
+    cleaned = re.sub(r"auto", "", val_str, flags=re.IGNORECASE).strip()
     if not cleaned:
         return default
     try:
-        return float(cleaned)
+        val = float(cleaned)
     except ValueError:
         return default
+    return val if math.isfinite(val) else default
 
 
 def _clean_int(val_str: str | None, default: int = 1) -> int:
-    """Parse an integer value safely."""
+    """Parse a finite integer value safely (accepting float strings like '4.0')."""
     if val_str is None:
         return default
-    try:
-        return int(val_str.strip())
-    except ValueError:
+    cleaned = re.sub(r"auto", "", val_str, flags=re.IGNORECASE).strip()
+    if not cleaned:
         return default
+    try:
+        return int(cleaned)
+    except ValueError:
+        try:
+            fval = float(cleaned)
+        except ValueError:
+            return default
+        return int(round(fval)) if math.isfinite(fval) else default
 
 
 def _clean_bool(val_str: str | None, default: bool = False) -> bool:
@@ -69,15 +79,24 @@ def _load_xml_root(file_path: Path) -> ET.Element:
     if raw_bytes.startswith(b"PK\x03\x04"):
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-                names = zf.namelist()
-                target = "rocket.ork" if "rocket.ork" in names else None
+                file_names = [
+                    n
+                    for n in zf.namelist()
+                    if not n.endswith("/")
+                    and not any(part.startswith("__MACOSX") for part in n.split("/"))
+                ]
+                target = next(
+                    (n for n in file_names if Path(n).name.lower() == "rocket.ork"),
+                    None,
+                )
                 if target is None:
-                    for name in names:
-                        if name.endswith(".ork") or name.endswith(".xml"):
+                    for name in file_names:
+                        lower_name = name.lower()
+                        if lower_name.endswith(".ork") or lower_name.endswith(".xml"):
                             target = name
                             break
-                if target is None and names:
-                    target = names[0]
+                if target is None and file_names:
+                    target = file_names[0]
                 if target is None:
                     raise OrkParseError(f"ZIP archive '{file_path.name}' is empty.")
                 raw_bytes = zf.read(target)
@@ -89,11 +108,14 @@ def _load_xml_root(file_path: Path) -> ET.Element:
         except (OSError, EOFError, zlib.error) as exc:
             raise OrkParseError(f"Corrupt GZIP .ork file '{file_path}': {exc}") from exc
 
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raw_bytes = raw_bytes[3:]
+
     try:
         return ET.fromstring(raw_bytes)
     except ET.ParseError:
         try:
-            text = raw_bytes.decode("utf-8", errors="replace")
+            text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
             return ET.fromstring(text)
         except ET.ParseError as exc:
             raise OrkParseError(f"Malformed XML in '{file_path}': {exc}") from exc
@@ -197,7 +219,16 @@ def _parse_fin_set(
         root_chord = _clean_float(elem.findtext("rootchord"), 0.0)
         tip_chord = _clean_float(elem.findtext("tipchord"), 0.0)
         span = _clean_float(elem.findtext("height"), 0.0)
-        sweep_length = _clean_float(elem.findtext("sweeplength"), 0.0)
+        sweep_len_text = elem.findtext("sweeplength")
+        if sweep_len_text is not None and sweep_len_text.strip():
+            sweep_length = _clean_float(sweep_len_text, 0.0)
+        else:
+            sweep_angle_text = elem.findtext("sweepangle")
+            if sweep_angle_text is not None and sweep_angle_text.strip() and span > 0.0:
+                ang_deg = max(-89.0, min(89.0, _clean_float(sweep_angle_text, 0.0)))
+                sweep_length = span * math.tan(math.radians(ang_deg))
+            else:
+                sweep_length = 0.0
 
     method, offset = _extract_position_offset(elem)
     root_le_x, root_te_x = _resolve_axial_span(
@@ -284,12 +315,20 @@ def _parse_launch_lug(
     )
 
 
-def _parse_body_component(
+def _is_auto_radius_text(val_str: str | None) -> bool:
+    """Return True if an XML radius element is omitted or specifies 'auto'."""
+    if val_str is None:
+        return True
+    cleaned = re.sub(r"auto", "", val_str, flags=re.IGNORECASE).strip()
+    return ("auto" in val_str.lower()) or (not cleaned)
+
+
+def _parse_body_component_with_flags(
     elem: ET.Element,
     axial_start: float,
     warnings: list[str],
-) -> BodyComponent | None:
-    """Parse one external aerodynamic body component and its aerodynamic subcomponents."""
+) -> tuple[BodyComponent, tuple[bool, bool]] | None:
+    """Parse one external body component plus (fore_is_auto, aft_is_auto) metadata."""
     c_type = elem.tag.lower()
     if c_type not in _BODY_TAGS:
         return None
@@ -306,19 +345,31 @@ def _parse_body_component(
     finish = SurfaceFinish.from_str(elem.findtext("finish"))
 
     if c_type == "nosecone":
-        aft_r = _clean_float(elem.findtext("aftradius") or elem.findtext("radius"), 0.0)
+        aft_raw = elem.findtext("aftradius") or elem.findtext("radius")
+        aft_r = _clean_float(aft_raw, 0.0)
         fore_r = 0.0
+        fore_auto = False
+        aft_auto = _is_auto_radius_text(aft_raw)
         if _clean_bool(elem.findtext("isflipped"), False):
             fore_r, aft_r = aft_r, fore_r
+            fore_auto, aft_auto = aft_auto, False
             c_type = "transition"
             warnings.append(f"NoseCone '{name}' is flipped; treating as tailcone profile.")
     elif c_type == "transition":
-        fore_r = _clean_float(elem.findtext("foreradius"), 0.0)
-        aft_r = _clean_float(elem.findtext("aftradius"), 0.0)
+        fore_raw = elem.findtext("foreradius")
+        aft_raw = elem.findtext("aftradius")
+        fore_r = _clean_float(fore_raw, 0.0)
+        aft_r = _clean_float(aft_raw, 0.0)
+        fore_auto = _is_auto_radius_text(fore_raw)
+        aft_auto = _is_auto_radius_text(aft_raw)
     else:  # bodytube
-        radius = _clean_float(elem.findtext("radius"), 0.0)
+        rad_raw = elem.findtext("radius")
+        radius = _clean_float(rad_raw, 0.0)
         fore_r = radius
         aft_r = radius
+        rad_auto = _is_auto_radius_text(rad_raw)
+        fore_auto = rad_auto
+        aft_auto = rad_auto
 
     fins: list[FinSet] = []
     rail_buttons: list[RailButton] = []
@@ -348,7 +399,7 @@ def _parse_body_component(
                     "currently omitted from axisymmetric baseline OML."
                 )
 
-    return BodyComponent(
+    comp = BodyComponent(
         name=name,
         component_type=c_type,
         length=length,
@@ -364,6 +415,17 @@ def _parse_body_component(
         rail_buttons=tuple(rail_buttons),
         launch_lugs=tuple(launch_lugs),
     )
+    return comp, (fore_auto, aft_auto)
+
+
+def _parse_body_component(
+    elem: ET.Element,
+    axial_start: float,
+    warnings: list[str],
+) -> BodyComponent | None:
+    """Parse one external aerodynamic body component and its aerodynamic subcomponents."""
+    parsed = _parse_body_component_with_flags(elem, axial_start=axial_start, warnings=warnings)
+    return parsed[0] if parsed is not None else None
 
 
 def _find_stage_elements(rocket_elem: ET.Element) -> list[ET.Element]:
@@ -379,7 +441,10 @@ def _find_stage_elements(rocket_elem: ET.Element) -> list[ET.Element]:
     return [rocket_elem]
 
 
-def _resolve_auto_radii(stages: list[Stage]) -> list[Stage]:
+def _resolve_auto_radii(
+    stages: list[Stage],
+    auto_flags: dict[tuple[int, int], tuple[bool, bool]] | None = None,
+) -> list[Stage]:
     """Propagate missing ('auto') radii forward and backward across sequential components."""
     flat: list[tuple[int, int, BodyComponent]] = []
     for s_idx, st in enumerate(stages):
@@ -387,23 +452,50 @@ def _resolve_auto_radii(stages: list[Stage]) -> list[Stage]:
             flat.append((s_idx, c_idx, comp))
 
     comps = [item[2] for item in flat]
+    flags = [
+        auto_flags.get((s_idx, c_idx), (True, True)) if auto_flags is not None else (True, True)
+        for s_idx, c_idx, _ in flat
+    ]
+
     # Forward pass
     for idx, c in enumerate(comps):
-        if c.component_type == "bodytube" and c.aft_radius == 0.0 and idx > 0:
+        fore_auto, aft_auto = flags[idx]
+        if c.component_type == "bodytube" and c.aft_radius == 0.0 and aft_auto and idx > 0:
             r = comps[idx - 1].aft_radius
             comps[idx] = _with_radii(c, r, r)
-        elif c.component_type == "transition" and c.fore_radius == 0.0 and idx > 0:
+        elif (
+            c.component_type == "transition"
+            and c.fore_radius == 0.0
+            and fore_auto
+            and idx > 0
+        ):
             comps[idx] = _with_radii(c, comps[idx - 1].aft_radius, c.aft_radius)
 
     # Backward pass
     for idx in range(len(comps) - 1, -1, -1):
         c = comps[idx]
-        if c.component_type == "nosecone" and c.aft_radius == 0.0 and idx + 1 < len(comps):
+        _fore_auto, aft_auto = flags[idx]
+        if (
+            c.component_type == "nosecone"
+            and c.aft_radius == 0.0
+            and aft_auto
+            and idx + 1 < len(comps)
+        ):
             comps[idx] = _with_radii(c, 0.0, comps[idx + 1].fore_radius)
-        elif c.component_type == "bodytube" and c.aft_radius == 0.0 and idx + 1 < len(comps):
+        elif (
+            c.component_type == "bodytube"
+            and c.aft_radius == 0.0
+            and aft_auto
+            and idx + 1 < len(comps)
+        ):
             r = comps[idx + 1].fore_radius
             comps[idx] = _with_radii(c, r, r)
-        elif c.component_type == "transition" and c.aft_radius == 0.0 and idx + 1 < len(comps):
+        elif (
+            c.component_type == "transition"
+            and c.aft_radius == 0.0
+            and aft_auto
+            and idx + 1 < len(comps)
+        ):
             comps[idx] = _with_radii(c, c.fore_radius, comps[idx + 1].fore_radius)
 
     # Reconstruct immutable Stage list
@@ -455,6 +547,7 @@ def parse_ork_file(file_path: str | Path) -> RocketModel:
     stage_elems = _find_stage_elements(rocket_elem)
 
     stages: list[Stage] = []
+    auto_flags: dict[tuple[int, int], tuple[bool, bool]] = {}
     warnings: list[str] = []
     current_axial_x = 0.0
 
@@ -468,10 +561,15 @@ def parse_ork_file(file_path: str | Path) -> RocketModel:
 
         stage_start = current_axial_x
         comps: list[BodyComponent] = []
+        stage_idx = len(stages)
         for comp_el in sub:
-            comp = _parse_body_component(comp_el, axial_start=current_axial_x, warnings=warnings)
-            if comp is not None:
+            parsed = _parse_body_component_with_flags(
+                comp_el, axial_start=current_axial_x, warnings=warnings
+            )
+            if parsed is not None:
+                comp, flg = parsed
                 current_axial_x = comp.axial_end
+                auto_flags[(stage_idx, len(comps))] = flg
                 comps.append(comp)
 
         if comps:
@@ -484,7 +582,7 @@ def parse_ork_file(file_path: str | Path) -> RocketModel:
                 )
             )
 
-    resolved_stages = _resolve_auto_radii(stages)
+    resolved_stages = _resolve_auto_radii(stages, auto_flags=auto_flags)
     model = RocketModel(
         name=rocket_name,
         stages=tuple(resolved_stages),

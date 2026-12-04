@@ -11,6 +11,8 @@ from ..models.rocket import RocketModel
 
 def classify_regime(flight: FlightCondition) -> FlowRegime:
     """Determine flow regime from override or free-stream Mach number."""
+    if not math.isfinite(flight.mach) or flight.mach <= 0.0:
+        raise ValueError(f"Mach number must be positive and finite, got {flight.mach!r}.")
     if flight.regime_override != FlowRegime.AUTO:
         return flight.regime_override
     if flight.mach < 0.30:
@@ -74,37 +76,14 @@ def recommend_solver(rocket: RocketModel, flight: FlightCondition) -> SolverReco
     # Supersonic (M >= 1.20)
     mach = max(1.2, flight.mach)
     mu_angle = math.asin(1.0 / mach)
-    # Ensure radial farfield clears Mach cone well downstream of the rocket
-    mach_cone_radial = 1.25 * math.tan(mu_angle) * 6.0
+    up_l = 3.0
+    down_l = 10.0
+    # Ensure radial farfield clears Mach cone at the downstream outlet boundary (x = (1 + down_L)*L)
+    mach_cone_radial = 1.25 * math.tan(mu_angle) * (1.0 + down_l)
     radial_l = max(6.0, min(14.0, round(mach_cone_radial, 1)))
-    if mach < 2.0:
-        notes.append(
-            f"Moderate supersonic Pressure-Based Coupled ideal-gas + Sutherland solver "
-            f"selected for 1.2 <= M < 2.0 (Mach angle {math.degrees(mu_angle):.1f} deg; "
-            f"higher unstructured shock stability and ~30% lower RAM than density-based)."
-        )
-        return SolverRecommendation(
-            regime=regime,
-            solver_type="pressure-based",
-            energy_enabled=True,
-            fluid_model="ideal-gas",
-            viscosity_model="sutherland",
-            turbulence_model="k-omega-sst",
-            compressibility_effects=True,
-            roughness_height_m=roughness_m,
-            inlet_bc_type="pressure-far-field",
-            outlet_bc_type="pressure-far-field",
-            farfield_bc_type="pressure-far-field",
-            recommended_upstream_L=3.0,
-            recommended_downstream_L=10.0,
-            recommended_radial_L=radial_l,
-            courant_number=5.0,
-            notes=tuple(notes),
-        )
-
     notes.append(
-        f"High supersonic density-based implicit solver (AUSM + CFL ramp) with ideal-gas + "
-        f"Sutherland viscosity (Mach angle {math.degrees(mu_angle):.1f} deg)."
+        f"Supersonic density-based implicit solver (AUSM + high-speed numerics + CFL ramp) "
+        f"with ideal-gas + Sutherland viscosity (Mach angle {math.degrees(mu_angle):.1f} deg)."
     )
     return SolverRecommendation(
         regime=regime,
@@ -118,8 +97,8 @@ def recommend_solver(rocket: RocketModel, flight: FlightCondition) -> SolverReco
         inlet_bc_type="pressure-far-field",
         outlet_bc_type="pressure-far-field",
         farfield_bc_type="pressure-far-field",
-        recommended_upstream_L=3.0,
-        recommended_downstream_L=10.0,
+        recommended_upstream_L=up_l,
+        recommended_downstream_L=down_l,
         recommended_radial_L=radial_l,
         courant_number=2.0,
         notes=tuple(notes),

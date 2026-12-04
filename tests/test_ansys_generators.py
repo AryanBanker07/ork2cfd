@@ -25,6 +25,7 @@ from ork2cfd.physics import compute_boundary_layer, recommend_solver
     [
         (0.2, "pressure-based"),
         (0.85, "pressure-based"),
+        (1.75, "density-based"),
         (2.0, "density-based"),
     ],
 )
@@ -243,6 +244,7 @@ def test_fluent_launcher_handles_missing_pyfluent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+
     from ork2cfd.ansys.detector import AnsysInstallation
     from ork2cfd.ansys.fluent_launcher import launch_fluent_run
 
@@ -279,7 +281,7 @@ def test_fluent_launcher_handles_missing_pyfluent(
     monkeypatch.setattr("ork2cfd.ansys.fluent_launcher.importlib.util.find_spec", _raise_missing)
     monkeypatch.setattr("ork2cfd.ansys.fluent_launcher.subprocess.Popen", _fake_popen)
 
-    # Falls back to fluent_meshing.jou when run_fluent.py is absent
+    # Falls back to fluent_meshing.jou when run_fluent.py is absent (relative filename for spaces)
     proc = launch_fluent_run(out_dir, ansys_install=install, cores=4, show_gui=False)
     assert proc.pid == 1234
     assert captured["cmd"] == [
@@ -289,7 +291,7 @@ def test_fluent_launcher_handles_missing_pyfluent(
         "-t4",
         "-g",
         "-i",
-        str(meshing_jou),
+        meshing_jou.name,
     ]
 
     # Prefers native Fluent -py -i run_fluent.py when run_fluent.py exists
@@ -305,7 +307,7 @@ def test_fluent_launcher_handles_missing_pyfluent(
         "-g",
         "-py",
         "-i",
-        str(run_py),
+        run_py.name,
     ]
 
 
@@ -315,6 +317,7 @@ def test_parse_cfd_results_and_visualizers(
 ) -> None:
     import io
     import json
+    import subprocess as _sp
 
     from ork2cfd.ansys.detector import AnsysInstallation
     from ork2cfd.ansys.fluent_launcher import (
@@ -417,7 +420,11 @@ def test_parse_cfd_results_and_visualizers(
             )
             return 0
 
+    real_popen = _sp.Popen
+
     def _mock_popen(cmd, cwd=None, env=None, **_kwargs):
+        if not isinstance(cmd, list):
+            return real_popen(cmd, cwd=cwd, env=env, **_kwargs)
         calls.append({"cmd": cmd, "cwd": cwd, "env": env})
         return _MockSolveProc()
 
@@ -430,7 +437,10 @@ def test_parse_cfd_results_and_visualizers(
     assert solved.primary_run is not None
     assert solved.primary_run.total_cd == pytest.approx(0.4412)
     assert solved.primary_run.wall_yplus_avg == pytest.approx(1.15)
-    assert len(milestones) == 2
+    assert milestones[:2] == [
+        "[ork2cfd] Volume mesh total cell count: 312000",
+        "[ork2cfd] Wrote cfd_summary.json",
+    ]
     assert calls[0]["cmd"] == [
         str(fluent_exe), "3ddp", "-meshing", "-g", "-t6", "-py", "-i", "run_fluent.py",
     ]
@@ -927,3 +937,432 @@ def test_script_escaping_subsonic_bc_zone_matching_and_launcher_guards(
     parsed = parse_cfd_results(pkg)
     assert parsed is not None and parsed.primary_run is not None
     assert parsed.primary_run.diverged is True
+
+
+def test_run_fluent_boi_rename_and_leak_cleanup(
+    synthetic_ork_file: Path,
+    tmp_path: Path,
+) -> None:
+    """BOI objects keep origin- names when rename_fluid=False and leaked SM BOIs are deleted."""
+    import json
+
+    rocket = parse_ork_file(synthetic_ork_file)
+    cfg = PipelineConfig(
+        domain=DomainConfig(mode=DomainMode.SYMMETRY_HALF),
+        flight=FlightCondition(mach=0.80, altitude_m=500.0),
+    )
+    bl = compute_boundary_layer(rocket, cfg.flight, cfg.domain.mode)
+    rec = recommend_solver(rocket, cfg.flight)
+    step_p = tmp_path / "R_cfd.step"
+    man_p = tmp_path / "R_manifest.json"
+    step_p.write_text("ISO-10303-21;", encoding="utf-8")
+    man_p.write_text(
+        json.dumps({
+            "named_selections_counts": {
+                "farfield": 1,
+                "outlet": 1,
+                "symmetry": 1,
+                "rocket_nosecone": 1,
+                "rocket_body": 1,
+                "rocket_fins": 4,
+                "rocket_base": 1,
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    scripts = generate_ansys_scripts(
+        output_dir=tmp_path,
+        stem="R",
+        rocket=rocket,
+        config=cfg,
+        bl=bl,
+        solver_rec=rec,
+        step_path=step_p,
+        manifest_path=man_p,
+    )
+    run_src = scripts["run_fluent.py"].read_text(encoding="utf-8")
+    assert "if rename_fluid and active_obj != boi_name:" in run_src
+    assert "leaked_bois = [" in run_src
+    assert "Removing leaked post-surface-mesh BOI objects before Describe Geometry" in run_src
+
+    ns: dict[str, object] = {"__name__": "test_sub", "__file__": str(scripts["run_fluent.py"])}
+    exec(compile(run_src, str(scripts["run_fluent.py"]), "exec"), ns)
+
+    class _FakeMU:
+        def __init__(self) -> None:
+            self.renamed: list[tuple[str, str]] = []
+            self.labeled: list[tuple[list[int], list[str]]] = []
+
+        def get_all_objects(self) -> list[str]:
+            return ["origin-fluid_domain", "origin-boi_nearfield", "origin-boi_wake"]
+
+        def get_face_zones_of_object(self, object_name: str, labels=None) -> list[int]:
+            return {
+                "origin-fluid_domain": [1, 2, 3],
+                "origin-boi_nearfield": [10, 11, 12],
+                "origin-boi_wake": [20, 21, 22],
+            }.get(object_name, [])
+
+        def get_average_bounding_box_center(self, face_zone_id_list) -> list[float]:
+            return [0.0, 0.0, 0.0]
+
+        def get_face_zone_area(self, face_zone_id_list) -> float:
+            return 1.0
+
+        def rename_object(self, old_object_name: str, new_object_name: str) -> None:
+            self.renamed.append((old_object_name, new_object_name))
+
+        def get_labels(self, object_name: str) -> list[str]:
+            if object_name == "origin-fluid_domain":
+                return ["farfield", "inlet", "outlet", "rocket_body"]
+            return []
+
+        def add_labels_on_face_zones(self, face_zone_id_list, label_name_list) -> None:
+            self.labeled.append((list(face_zone_id_list), list(label_name_list)))
+
+    fake_mu = _FakeMU()
+
+    class _FakeMeshing:
+        meshing_utilities = fake_mu
+
+    manifest = {
+        "solid_names": ["fluid_domain", "boi_nearfield", "boi_wake"],
+        "boi_solids_meta": {
+            "boi_nearfield": {"bbox_center_m": [0.5, 0.0, 0.0], "area_m2": 1.0},
+            "boi_wake": {"bbox_center_m": [2.0, 0.0, 0.0], "area_m2": 2.0},
+        },
+        "named_selections_counts": {"farfield": 1, "inlet": 1, "outlet": 1, "rocket_body": 1},
+    }
+    ensure_fn = ns["_ensure_zone_labels_from_manifest"]
+    fluid_obj, boi_map = ensure_fn(_FakeMeshing(), manifest, rename_fluid=False)
+    assert fluid_obj == "origin-fluid_domain"
+    assert boi_map == {
+        "boi_nearfield": "origin-boi_nearfield",
+        "boi_wake": "origin-boi_wake",
+    }
+    assert fake_mu.renamed == []
+    assert ([10, 11, 12], ["boi_nearfield"]) in fake_mu.labeled
+    assert ([20, 21, 22], ["boi_wake"]) in fake_mu.labeled
+
+
+def test_wave1_ansys_gauge_pressure_nose_split_jou_and_mpi_fallback(
+    synthetic_ork_file: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify compressible gauge-pressure setup, solver nose split, outlet BCs, and MPI fallback."""
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from ork2cfd.ansys.detector import AnsysInstallation
+    from ork2cfd.ansys.fluent_launcher import _is_mpi_error, run_fluent_solve_blocking
+    from ork2cfd.ansys.next_steps import _symmetry_instancing_hint, build_ansys_next_steps_markdown
+    from ork2cfd.ansys.script_generator import _symmetry_multiplier
+
+    rocket = parse_ork_file(synthetic_ork_file)
+    cfg = PipelineConfig(
+        domain=DomainConfig(mode=DomainMode.SYMMETRY_SECTOR),
+        flight=FlightCondition(mach=1.40, altitude_m=1000.0, aoa_deg=2.0),
+    )
+    bl = compute_boundary_layer(rocket, cfg.flight, cfg.domain.mode)
+    rec = recommend_solver(rocket, cfg.flight)
+
+    step_p = tmp_path / "R_cfd.step"
+    man_p = tmp_path / "R_manifest.json"
+    step_p.write_text("ISO-10303-21;", encoding="utf-8")
+    man_p.write_text(
+        json.dumps({
+            "named_selections_counts": {
+                "farfield": 1,
+                "outlet": 1,
+                "symmetry": 1,
+                "rocket_nosecone": 1,
+                "rocket_body": 1,
+                "rocket_fins": 4,
+                "rocket_base": 1,
+            }
+        }),
+        encoding="utf-8",
+    )
+    scripts = generate_ansys_scripts(
+        output_dir=tmp_path,
+        stem="R",
+        rocket=rocket,
+        config=cfg,
+        bl=bl,
+        solver_rec=rec,
+        step_path=step_p,
+        manifest_path=man_p,
+    )
+
+    run_src = scripts["run_fluent.py"].read_text(encoding="utf-8")
+    ast.parse(run_src, filename="run_fluent.py")
+    assert "operating_pressure(PRESSURE_PA)" in run_src
+    assert "reference_values.pressure(0.0)" in run_src
+    assert "gauge_p = 0.0 if use_compressible else PRESSURE_PA" in run_src
+    assert 'inserted = vol_mesh.InsertNextTask(CommandName="ImproveVolumeMesh")' in run_src
+    assert "auto_node_move([\"*\"], [\"*\"], 0.08" in run_src
+    assert "merged_nose_body" in run_src
+
+    solver_jou = scripts["fluent_solver.jou"].read_text(encoding="utf-8")
+    assert "/define/boundary-conditions/zone-type outlet pressure-far-field" in solver_jou
+    assert "/report/reference-values/pressure 0.0" in solver_jou
+    assert "/define/operating-conditions/operating-pressure 0.0" not in solver_jou
+
+    mesh_jou = scripts["fluent_meshing.jou"].read_text(encoding="utf-8")
+    assert "BoundaryLabelList" in mesh_jou
+    assert "FaceScope.GrowOn" in mesh_jou
+
+    md = build_ansys_next_steps_markdown(rocket, "R", cfg, bl, rec, 4.0)
+    assert "X_CP = +M_z / F_N" in md
+    assert "**Pressure (`p_ref`)**" in md
+    hs_hint = _symmetry_instancing_hint(DomainMode.SYMMETRY_HALF_SECTOR, 8.0)
+    assert "Number of Copies = 4" in hs_hint
+    assert "Apply Reflection" in hs_hint
+
+    # Coprime 3-fin + 4-fin rocket has rotational_symmetry_order=1 -> sym multiplier 1.0
+    from ork2cfd.models import BodyComponent, FinCrossSection, FinSet, RocketModel, Stage
+
+    coprime = RocketModel(
+        name="Coprime",
+        stages=(
+            Stage(
+                name="S1",
+                components=(
+                    BodyComponent(
+                        "Body",
+                        "bodytube",
+                        0.4,
+                        0.05,
+                        0.05,
+                        axial_start=0.0,
+                        axial_end=0.4,
+                        fins=(
+                            FinSet(
+                                "F3", "trapezoid", 3, 0.1, 0.05, 0.05, 0.02, 0.003,
+                                FinCrossSection.SQUARE,
+                                global_root_le_x=0.1, global_root_te_x=0.2,
+                            ),
+                            FinSet(
+                                "F4", "trapezoid", 4, 0.1, 0.05, 0.05, 0.02, 0.003,
+                                FinCrossSection.SQUARE,
+                                global_root_le_x=0.25, global_root_te_x=0.35,
+                            ),
+                        ),
+                    ),
+                ),
+                axial_start=0.0,
+                axial_end=0.4,
+            ),
+        ),
+    )
+    assert _symmetry_multiplier(coprime, DomainMode.SYMMETRY_HALF_SECTOR) == 1.0
+
+    # Test _split_nose_body_in_solver runs even when blunt tip cap 'rocket_nosecone.683' exists
+    ns: dict[str, object] = {"__name__": "test_sub", "__file__": str(scripts["run_fluent.py"])}
+    exec(compile(run_src, str(scripts["run_fluent.py"]), "exec"), ns)
+
+    sep_called: list[tuple[str, str, str]] = []
+    renamed: list[tuple[str, str]] = []
+    current_walls = ["rocket_nosecone.683", "rocket_body.671", "rocket_base.677"]
+
+    class _FakeSurfaceReport:
+        def __init__(self) -> None:
+            self.surface_names: list[str] = []
+
+    class _FakeSurfaceReports:
+        def __init__(self) -> None:
+            self._objs: dict[str, _FakeSurfaceReport] = {}
+
+        def get_object_names(self):
+            return list(self._objs.keys())
+
+        def create(self, name: str):
+            obj = _FakeSurfaceReport()
+            self._objs[name] = obj
+            return obj
+
+        def delete(self, names: list[str]):
+            for n in names:
+                self._objs.pop(n, None)
+
+    class _FakeReportDefs:
+        def __init__(self) -> None:
+            self.surface = _FakeSurfaceReports()
+
+        def compute(self, report_defs: list[str]):
+            out = []
+            for rname in report_defs:
+                zn = self.surface._objs[rname].surface_names[0]
+                mean_x = 0.2 if zn == "rocket_body.699" else 1.2
+                out.append({rname: [mean_x, "m"]})
+            return out
+
+    class _FakeHexReg:
+        type = SimpleNamespace(
+            option="",
+            hexahedron=SimpleNamespace(min_point=[], max_point=[], inside=False),
+        )
+
+    class _FakeCellRegs:
+        def __init__(self) -> None:
+            self._regs: dict[str, _FakeHexReg] = {}
+
+        def get_object_names(self):
+            return list(self._regs.keys())
+
+        def create(self, name: str):
+            r = _FakeHexReg()
+            self._regs[name] = r
+            return r
+
+    def _sep_mark(bzone, reg, inside):
+        sep_called.append((bzone, reg, inside))
+        current_walls.append("rocket_body.699")
+
+    def _zone_name(old_z, new_z):
+        renamed.append((old_z, new_z))
+        if old_z in current_walls:
+            current_walls[current_walls.index(old_z)] = new_z
+
+    class _FakeWalls:
+        def get_object_names(self):
+            return list(current_walls)
+
+    sroot = SimpleNamespace(
+        setup=SimpleNamespace(boundary_conditions=SimpleNamespace(wall=_FakeWalls())),
+        solution=SimpleNamespace(
+            cell_registers=_FakeCellRegs(),
+            report_definitions=_FakeReportDefs(),
+        ),
+    )
+    solver_sess = SimpleNamespace(
+        tui=SimpleNamespace(
+            mesh=SimpleNamespace(
+                modify_zones=SimpleNamespace(sep_face_zone_mark=_sep_mark, zone_name=_zone_name)
+            )
+        )
+    )
+    manifest_split = {
+        "named_selections_faces": [
+            {
+                "zone": "rocket_nosecone",
+                "bbox_min_m": [0.0, -0.05, -0.05],
+                "bbox_max_m": [0.4, 0.05, 0.05],
+                "area_m2": 0.05,
+            }
+        ],
+        "named_selections_counts": {"rocket_nosecone": 1, "rocket_body": 1, "rocket_base": 1},
+    }
+    after_split = ns["_split_nose_body_in_solver"](
+        sroot, solver_sess, manifest_split, list(current_walls), merged_nose_body=True
+    )
+    assert sep_called == [("rocket_body.671", "ork2cfd_nose_clip", "yes")]
+    assert "rocket_nosecone" in after_split
+    assert "rocket_body.671" in after_split
+
+    # MPI error classifier + single fallback retry inside run_fluent_solve_blocking
+    assert _is_mpi_error("mpt_accept: warning: connection timed out")
+    assert not _is_mpi_error("Exceeded 512k student limit")
+
+    pkg_dir = tmp_path / "mpi_pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "run_fluent.py").write_text("# stub", encoding="utf-8")
+    (pkg_dir / "mesh_convergence.json").write_text("{}", encoding="utf-8")
+    (pkg_dir / "Old_M0.80_mach.png").write_text("png", encoding="utf-8")
+    fluent_exe = tmp_path / "fluent.exe"
+    fluent_exe.write_text("stub", encoding="utf-8")
+    install = AnsysInstallation("25.2", "v252", "25.2.170", tmp_path, None, fluent_exe, None)
+
+    seen_cmds: list[list[str]] = []
+
+    class _MpiRetryProc:
+        def __init__(self, fail_mpi: bool) -> None:
+            self._fail = fail_mpi
+            msg = "mpt_accept: connection timed out\n" if fail_mpi else "[ork2cfd] Done\n"
+            self.stdout = io.StringIO(msg)
+
+        def wait(self) -> int:
+            if self._fail:
+                return 1
+            (pkg_dir / "cfd_summary.json").write_text(
+                json.dumps({
+                    "rocket_name": "R",
+                    "runs": [{"mach": 0.8, "total_cd": 0.45, "total_drag_n": 100.0}],
+                }),
+                encoding="utf-8",
+            )
+            return 0
+
+    def _popen_mpi(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        return _MpiRetryProc(len(seen_cmds) == 1)
+
+    monkeypatch.setattr("ork2cfd.ansys.fluent_launcher.subprocess.Popen", _popen_mpi)
+    res_mpi = run_fluent_solve_blocking(pkg_dir, install, cores=4)
+    assert res_mpi.primary_run is not None and res_mpi.primary_run.total_cd == pytest.approx(0.45)
+    assert len(seen_cmds) == 2
+    assert "-mpi=msmpi" in seen_cmds[1]
+    assert not (pkg_dir / "mesh_convergence.json").exists()
+    assert not (pkg_dir / "Old_M0.80_mach.png").exists()
+
+
+def test_supersonic_density_based_warmup_and_ausm(
+    synthetic_ork_file: Path,
+    tmp_path: Path,
+) -> None:
+    """Ensure Mach 1.75 density-based scripts use AUSM, HSN, 1st->2nd warmup & CFL ramp."""
+    from ork2cfd.ansys import generate_ansys_scripts
+    from ork2cfd.models import (
+        DomainConfig,
+        DomainMode,
+        EnclosureShape,
+        FlightCondition,
+        PipelineConfig,
+    )
+    from ork2cfd.parser import parse_ork_file
+    from ork2cfd.physics import compute_boundary_layer, recommend_solver
+
+    rkt = parse_ork_file(synthetic_ork_file)
+    flight = FlightCondition(mach=1.75, altitude_m=4000.0)
+    rec = recommend_solver(rkt, flight)
+    assert rec.solver_type == "density-based"
+    bl = compute_boundary_layer(rkt, flight, DomainMode.SYMMETRY_HALF)
+    dom_cfg = DomainConfig(mode=DomainMode.SYMMETRY_HALF, shape=EnclosureShape.BULLET)
+    pipe_cfg = PipelineConfig(
+        flight=flight,
+        domain=dom_cfg,
+    )
+    step_path = tmp_path / "supersonic_test_cfd.step"
+    man_path = tmp_path / "supersonic_test_manifest.json"
+    step_path.write_text("STEP", encoding="utf-8")
+    man_path.write_text("{}", encoding="utf-8")
+    scripts = generate_ansys_scripts(
+        output_dir=tmp_path,
+        stem="supersonic_test",
+        rocket=rkt,
+        config=pipe_cfg,
+        bl=bl,
+        solver_rec=rec,
+        step_path=step_path,
+        manifest_path=man_path,
+    )
+    txt = scripts["run_fluent.py"].read_text(encoding="utf-8")
+    assert 'SOLVER_TYPE = "density-based"' in txt
+    assert "_is_setting_active" in txt
+    assert "_set_discretization_order" in txt
+    assert "_set_ausm_flux" in txt
+    assert "p_v_coupling" in txt and "flux_type" in txt
+    assert '"flow"' in txt
+    assert "get_object_names" in txt
+    assert "pseudo_time_settings" in txt
+    assert "time_step_size_scale_factor" in txt
+    assert "robust_fluxes" in txt
+    assert "high_order_term_relaxation" in txt
+    assert "first-order-upwind" in txt
+    assert "second-order-upwind" in txt
+    assert "high_speed_numerics" in txt
+    assert "_set_courant_number(sroot, solver_session, active_solver, 0.5)" in txt
+    assert "target_cfl = min(2.0, COURANT_NUMBER)" in txt

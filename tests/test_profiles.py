@@ -92,3 +92,12 @@ def test_secant_ogive_param_gt_one_endpoints() -> None:
     assert all(r >= 0.0 for r in radii)
     # Secant ogive with k > 1 has smaller radius of curvature than tangent ogive -> smooth bulge
     assert max(radii) < 0.06
+
+
+def test_wave3_nonfinite_and_negative_power_profile_safety() -> None:
+    from ork2cfd.models._curves import evaluate_profile_radius
+
+    r_nan = evaluate_profile_radius("nosecone", "haack", float("nan"), 0.5, 0.0, 0.05, float("nan"))
+    assert r_nan == pytest.approx(0.0)
+    r_pow = evaluate_profile_radius("transition", "power", -0.5, 0.2, 0.05, 0.03, 0.1)
+    assert 0.03 <= r_pow <= 0.05

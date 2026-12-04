@@ -40,6 +40,7 @@ def validate_brep_shape(
     expect_2d: bool = False,
     sliver_area_threshold_mm2: float = 0.02,
     micro_edge_threshold_mm: float = 0.02,
+    allow_multiple_solids: bool = False,
 ) -> BrepValidationStats:
     """Inspect an OCCT TopoDS_Shape (built in mm) and return SI metrics + warnings."""
     analyzer = BRepCheck_Analyzer(shape)
@@ -61,10 +62,13 @@ def validate_brep_shape(
         edge = TopoDS.Edge_s(edge_face_map.FindKey(idx))
         if BRep_Tool.Degenerated_s(edge) or edge.Orientation() == TopAbs_INTERNAL:
             continue
-        adj_faces = edge_face_map.FindFromIndex(idx).Extent()
-        if not expect_2d and adj_faces < 2:
+        adj_list = edge_face_map.FindFromIndex(idx)
+        adj_faces = adj_list.Extent()
+        if not expect_2d and adj_faces == 0:
+            free_edges += 1
+        elif not expect_2d and adj_faces < 2:
             # Verify edge is not solely an internal edge within its single adjacent face
-            single_face = TopoDS.Face_s(edge_face_map.FindFromIndex(idx).First())
+            single_face = TopoDS.Face_s(adj_list.First())
             is_internal_only = False
             fexp = TopExp_Explorer(single_face, TopAbs_EDGE)
             while fexp.More():
@@ -111,12 +115,17 @@ def validate_brep_shape(
 
     inv_s = 1.0 / SCALE_M_TO_MM
     warnings: list[str] = []
+    solid_ok = solid_count >= 1 if allow_multiple_solids else solid_count == 1
     is_watertight = is_valid and (
-        expect_2d or (free_edges == 0 and solid_count >= 1 and vol_mm3 > 0)
+        expect_2d or (free_edges == 0 and solid_ok and vol_mm3 > 0)
     )
 
     if not is_valid:
         warnings.append("OCCT BRepCheck_Analyzer flagged topological anomalies.")
+    if not expect_2d and not allow_multiple_solids and solid_count > 1:
+        warnings.append(
+            f"Detected {solid_count} disconnected solids; expected a single fused solid."
+        )
     if not expect_2d and free_edges > 0:
         warnings.append(f"Detected {free_edges} free/unsewn edge(s); shell is not watertight.")
     if 0.0 < min_edge_mm < micro_edge_threshold_mm:

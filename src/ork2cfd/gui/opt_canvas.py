@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import customtkinter as ctk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -39,6 +41,7 @@ class OptimizationPlotCanvas(ctk.CTkFrame):
         self._last_min_sm = 2.0
         self._last_stage = ""
         self._last_rocket = ""
+        self._last_thickness_locked: bool | None = None
 
         self.figure = Figure(figsize=(6.8, 4.6), dpi=100)
         self.axes = [
@@ -62,6 +65,7 @@ class OptimizationPlotCanvas(ctk.CTkFrame):
                 min_sm_cal=self._last_min_sm,
                 target_stage_name=self._last_stage,
                 rocket_name=self._last_rocket,
+                thickness_locked=self._last_thickness_locked,
             )
             return
         self._apply_axes_theme()
@@ -147,6 +151,7 @@ class OptimizationPlotCanvas(ctk.CTkFrame):
         min_sm_cal: float = 2.0,
         target_stage_name: str = "",
         rocket_name: str = "",
+        thickness_locked: bool | None = None,
     ) -> None:
         """Redraw all four live optimization plots from completed SimEvaluation records."""
         if not evals:
@@ -157,6 +162,7 @@ class OptimizationPlotCanvas(ctk.CTkFrame):
         self._last_min_sm = min_sm_cal
         self._last_stage = target_stage_name
         self._last_rocket = rocket_name
+        self._last_thickness_locked = thickness_locked
 
         if self._ax_twin is not None:
             self._ax_twin.remove()
@@ -168,30 +174,43 @@ class OptimizationPlotCanvas(ctk.CTkFrame):
         edge_col = "#f8fafc" if self._dark else "#0f172a"
 
         baseline = evals[0]
-        valid_evals = [e for e in evals if not e.diverged]
+        valid_evals = [
+            e
+            for e in evals
+            if not e.diverged
+            and math.isfinite(e.cd_total)
+            and math.isfinite(e.stability.static_margin_cal)
+        ]
         feasible = [e for e in valid_evals if e.stability.feasible]
         best = min(feasible or valid_evals or evals, key=lambda e: e.cd_total)
 
-        plot_evals = valid_evals or evals
+        plot_evals = valid_evals or [
+            e for e in evals if math.isfinite(e.cd_total)
+        ] or evals
         indices = [e.sim_index for e in plot_evals]
+        rb_indices: list[int] = []
         running_best: list[float] = []
         cur_best = float("inf")
+        require_feasible = bool(feasible)
         for ev in plot_evals:
-            if ev.stability.feasible or cur_best == float("inf"):
+            if not require_feasible or ev.stability.feasible:
                 cur_best = min(cur_best, ev.cd_total)
-            running_best.append(cur_best)
+            if cur_best < float("inf"):
+                rb_indices.append(ev.sim_index)
+                running_best.append(cur_best)
 
         # Panel 1: Whole-Stage/Rocket Total Cd Convergence History
         ax0 = self.axes[0]
-        ax0.plot(
-            indices,
-            running_best,
-            "--",
-            color="#22c55e",
-            lw=1.5,
-            label="Running Best",
-            zorder=3,
-        )
+        if rb_indices:
+            ax0.plot(
+                rb_indices,
+                running_best,
+                "--",
+                color="#22c55e",
+                lw=1.5,
+                label=("Running Best" if require_feasible else "Running Best (All)"),
+                zorder=3,
+            )
         ax0.axhline(
             baseline.cd_total,
             color="#94a3b8",
@@ -343,12 +362,23 @@ class OptimizationPlotCanvas(ctk.CTkFrame):
         if best.cd_fins is not None:
             air_cd = best.cd_total - best.cd_fins
             comp_txt = f"\n(Airframe={air_cd:.4f} + Fins={best.cd_fins:.4f})"
+        is_thick_locked = (
+            abs(oc.thickness - bc.thickness) <= 1e-6
+            if thickness_locked is None
+            else thickness_locked
+        )
+        thick_note = (
+            "(locked)"
+            if is_thick_locked
+            else f"({(oc.thickness - bc.thickness) * 1000:+.2f} mm)"
+        )
         box_txt = (
             f"Best #{best.sim_index} ({oc.cross_section.value}):\n"
             f"Stage/Rocket Total Cd={best.cd_total:.5f} ({delta_pct:+.2f}%){comp_txt}\n"
             f"cr={oc.root_chord*1000:.1f} ct={oc.tip_chord*1000:.1f} mm\n"
             f"span={oc.span*1000:.1f} mm | sweep={oc.sweep_angle_deg:.1f}°\n"
-            f"thick={oc.thickness*1000:.2f} mm (locked) | SM={best.stability.static_margin_cal:.2f}"
+            f"thick={oc.thickness*1000:.2f} mm {thick_note} "
+            f"| SM={best.stability.static_margin_cal:.2f}"
         )
         box_bg = "#0f172a" if self._dark else "#ffffff"
         ax3.text(

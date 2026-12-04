@@ -10,6 +10,7 @@ from OCP.Bnd import Bnd_Box
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
+from OCP.IFSelect import IFSelect_RetDone
 from OCP.Interface import Interface_Static
 from OCP.Quantity import Quantity_Color, Quantity_TOC_RGB
 from OCP.STEPCAFControl import STEPCAFControl_Controller, STEPCAFControl_Writer
@@ -167,7 +168,7 @@ def export_step_with_names(
         raise GeometryBuildError("STEPCAFControl_Writer failed to transfer XCAF document.")
 
     status = writer.Write(str(step_path))
-    if int(status) != 1 or not step_path.exists():
+    if status != IFSelect_RetDone or not step_path.exists():
         raise GeometryBuildError(f"Failed to write STEP file to '{step_path}'.")
 
     manifest = _build_manifest_dict(domain_out, rocket, cad_config, domain_config, step_path)
